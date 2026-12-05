@@ -311,7 +311,11 @@ class _HeroSection extends StatelessWidget {
         icon: const Icon(Icons.play_arrow, size: 20),
         label: Text(
           [
-            isSeries ? '播放 第 ${episodes.indexOf(currentEpisode) + 1} 集' : '播放',
+            // 优先显示文件名里的真实集号：B 站连载的动画常按「第203集」
+            // 编号，而当前季目录里它可能只是第 27 个文件。
+            isSeries
+                ? '播放 第 ${_episodeNumber(currentEpisode, episodes.indexOf(currentEpisode) + 1)} 集'
+                : '播放',
             if (knownDuration > 0) _formatDuration(knownDuration),
           ].join('  '),
         ),
@@ -1286,7 +1290,7 @@ class _EpisodeCard extends StatelessWidget {
     ),
     child: Center(
       child: Text(
-        '第 ${index + 1} 集',
+        '第 ${_episodeNumber(episode, index + 1)} 集',
         style: const TextStyle(
           color: Colors.white70,
           fontSize: 13,
@@ -1359,14 +1363,15 @@ class _EpisodeCard extends StatelessWidget {
               const SizedBox(height: 8),
               Text(
                 () {
+                  final number = _episodeNumber(episode, index + 1);
                   final title = episode.episodeTitle;
                   // 占位集名（第1话/第2集/Episode 1）没有信息量，只显示集号
                   if (title != null &&
                       title.trim().isNotEmpty &&
                       !MediaLibrary.isPlaceholderEpisodeTitle(title)) {
-                    return '${index + 1}. $title';
+                    return '$number. $title';
                   }
-                  return '第 ${index + 1} 集';
+                  return '第 $number 集';
                 }(),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -1654,6 +1659,11 @@ class _ExtraCard extends StatelessWidget {
     );
   }
 }
+
+/// 集号：优先文件名里的真实集号（支持「第203集」这类连续编号），
+/// 解析不到时回退到列表位置。
+int _episodeNumber(ScannedVideo episode, int fallback) =>
+    MediaLibrary.episodeNumberOfVideo(episode) ?? fallback;
 
 /// 当前是否暗色主题（少量需要反转对比度的地方用）。
 bool _isDark(BuildContext context) =>
