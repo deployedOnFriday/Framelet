@@ -86,6 +86,18 @@ class _PlayerPageState extends State<PlayerPage> {
   double _lastThumbnailSec = -100;
   bool _capturingThumbnail = false;
 
+  /// 拖动进度条时的画面预览。用 ValueNotifier 驱动，避免每次指针移动都
+  /// 重建整个播放页；截图按 2 秒一档缓存，回拖时不重复解码。
+  final ValueNotifier<_SeekPreviewState> _seekPreview =
+      ValueNotifier(const _SeekPreviewState());
+  static const _seekPreviewInterval = Duration(milliseconds: 200);
+  static const _seekPreviewMaxCache = 40;
+  final Map<int, Uint8List> _seekPreviewCache = {};
+  Timer? _seekPreviewTimer;
+  DateTime _lastSeekPreviewAt = DateTime.fromMillisecondsSinceEpoch(0);
+  int _seekPreviewGeneration = 0;
+  bool _seekPreviewDragging = false;
+
   /// 常驻播放器会保留上一段视频的状态。新文件真正 open 完成前，
   /// 忽略 position/duration/completed 等旧事件，避免把上一集当成当前集。
   bool _acceptStreamEvents = false;
@@ -456,6 +468,8 @@ class _PlayerPageState extends State<PlayerPage> {
     _volumePersistTimer?.cancel();
     _resumeSeekTimer?.cancel();
     _danmakuHintTimer?.cancel();
+    _seekPreviewTimer?.cancel();
+    _seekPreview.dispose();
     _outroCountdownTimer?.cancel();
     _outroCountdown.dispose();
     _skipPrompt.dispose();
@@ -880,6 +894,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _subtitleRestored = false;
       _subtitleDiscoveryDone = false;
     });
+    _resetSeekPreview();
     _title.value = _headerTitle;
     unawaited(_loadSkipMarks());
     if (osd != null) _showOsd(osd);
@@ -1465,6 +1480,105 @@ class _PlayerPageState extends State<PlayerPage> {
       // 截图失败不影响播放与续播。
     } finally {
       _capturingThumbnail = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 进度条拖动预览
+  // ---------------------------------------------------------------------------
+
+  void _beginSeekPreview(double seconds) {
+    if (!mounted || _durationSec <= 0) return;
+    _seekPreviewDragging = true;
+    _seekPreview.value = _SeekPreviewState(
+      timeSec: seconds.clamp(0.0, _durationSec),
+      visible: true,
+      dx: _seekPreview.value.dx,
+    );
+  }
+
+  /// 更新预览时间。截图最多每 200ms 触发一次，连续拖动时不会把播放器
+  /// 的 seek 队列塞满；回拖到已缓存的 2 秒档位时直接复用图片。
+  void _updateSeekPreview(
+    double seconds, {
+    double? dx,
+    bool seek = true,
+  }) {
+    if (!mounted || _durationSec <= 0) return;
+    final time = seconds.clamp(0.0, _durationSec);
+    _seekPreview.value = _seekPreview.value.copyWith(
+      timeSec: time,
+      visible: true,
+      dx: dx,
+    );
+    final now = DateTime.now();
+    final elapsed = now.difference(_lastSeekPreviewAt);
+    if (elapsed >= _seekPreviewInterval) {
+      _lastSeekPreviewAt = now;
+      unawaited(_captureSeekPreview(time, seek));
+      return;
+    }
+    _seekPreviewTimer?.cancel();
+    _seekPreviewTimer = Timer(_seekPreviewInterval - elapsed, () {
+      if (!mounted) return;
+      _lastSeekPreviewAt = DateTime.now();
+      unawaited(_captureSeekPreview(_seekPreview.value.timeSec, seek));
+    });
+  }
+
+  void _endSeekPreview() {
+    _seekPreviewTimer?.cancel();
+    _seekPreviewGeneration++;
+    _seekPreviewDragging = false;
+    if (!mounted) return;
+    _seekPreview.value = _seekPreview.value.copyWith(visible: false);
+  }
+
+  Future<void> _captureSeekPreview(double target, bool seek) async {
+    if (!mounted || _durationSec <= 0) return;
+    final generation = ++_seekPreviewGeneration;
+    final bucket = (target / 2).floor();
+    final cached = _seekPreviewCache[bucket];
+    if (cached != null) {
+      if (_seekPreview.value.visible) {
+        _seekPreview.value = _seekPreview.value.copyWith(image: cached);
+      }
+      return;
+    }
+    try {
+      if (seek) {
+        await _player.seek(Duration(milliseconds: (target * 1000).round()));
+      }
+      // 截图要等 seek 后的帧真正解出来，否则会拿到上一帧。
+      final deadline = DateTime.now().add(const Duration(milliseconds: 700));
+      while (DateTime.now().isBefore(deadline)) {
+        if (!mounted || generation != _seekPreviewGeneration) return;
+        if ((_positionSec - target).abs() <= 3.0) break;
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      if (!mounted || generation != _seekPreviewGeneration) return;
+      final bytes = await _player.screenshot(format: 'image/jpeg');
+      if (bytes == null || bytes.isEmpty) return;
+      if (!mounted || generation != _seekPreviewGeneration) return;
+      _seekPreviewCache[bucket] = bytes;
+      if (_seekPreviewCache.length > _seekPreviewMaxCache) {
+        _seekPreviewCache.remove(_seekPreviewCache.keys.first);
+      }
+      if (_seekPreview.value.visible) {
+        _seekPreview.value = _seekPreview.value.copyWith(image: bytes);
+      }
+    } catch (_) {
+      // 预览失败不影响正常播放。
+    }
+  }
+
+  void _resetSeekPreview() {
+    _seekPreviewTimer?.cancel();
+    _seekPreviewGeneration++;
+    _seekPreviewDragging = false;
+    _seekPreviewCache.clear();
+    if (mounted) {
+      _seekPreview.value = const _SeekPreviewState();
     }
   }
 
@@ -2734,6 +2848,8 @@ class _PlayerPageState extends State<PlayerPage> {
                                   ? const SizedBox.shrink()
                                   : MaterialDesktopVideoControls(state),
                             ),
+                            if (!touch && !_isTv)
+                              _buildDesktopSeekPreviewOverlay(context),
                             if (_isTv)
                               Positioned.fill(child: _buildTvControls()),
                             _buildOsdOverlay(),
@@ -2883,6 +2999,80 @@ class _PlayerPageState extends State<PlayerPage> {
   // 电视控制层
   // ---------------------------------------------------------------------------
 
+  /// 桌面端进度条上方的拖动预览。media_kit 的进度条是内建控件，
+  /// 这里在底部叠一层透明监听：只观察指针拖动，不拦截点击，
+  /// 播放/暂停、按钮和自带进度条仍能正常收到事件。
+  Widget _buildDesktopSeekPreviewOverlay(BuildContext context) {
+    if (_durationSec <= 0) return const SizedBox.shrink();
+    return Positioned(
+      left: 0,
+      right: 0,
+      bottom: 0,
+      height: 120,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerDown: (_) {
+                _seekPreviewDragging = true;
+              },
+              onPointerMove: (event) {
+                if (!_seekPreviewDragging || _durationSec <= 0) return;
+                final width = MediaQuery.sizeOf(context).width;
+                final trackWidth = (width - 32).clamp(1.0, double.infinity);
+                final percent = ((event.localPosition.dx - 16) / trackWidth)
+                    .clamp(0.0, 1.0);
+                _updateSeekPreview(
+                  _durationSec * percent,
+                  dx: event.localPosition.dx,
+                );
+              },
+              onPointerUp: (_) {
+                _seekPreviewDragging = false;
+                _endSeekPreview();
+              },
+              onPointerCancel: (_) {
+                _seekPreviewDragging = false;
+                _endSeekPreview();
+              },
+              child: const SizedBox.expand(),
+            ),
+          ),
+          Positioned.fill(
+            child: IgnorePointer(
+              child: ValueListenableBuilder<_SeekPreviewState>(
+                valueListenable: _seekPreview,
+                builder: (context, preview, _) {
+                  if (!preview.visible) return const SizedBox.shrink();
+                  final screenWidth = MediaQuery.sizeOf(context).width;
+                  final left = (preview.dx - _SeekPreview.width / 2).clamp(
+                    8.0,
+                    screenWidth - _SeekPreview.width - 8,
+                  );
+                  return Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      Positioned(
+                        left: left,
+                        bottom: 112,
+                        child: _SeekPreview(
+                          image: preview.image,
+                          timeSec: preview.timeSec,
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildTvControls() {
     final duration = _durationSec <= 0 ? 1.0 : _durationSec;
     final position = (_tvScrubSeconds ?? _positionSec).clamp(0.0, duration);
@@ -2982,32 +3172,97 @@ class _PlayerPageState extends State<PlayerPage> {
                             ),
                             const SizedBox(width: 18),
                             Expanded(
-                              child: SliderTheme(
-                                data: SliderTheme.of(context).copyWith(
-                                  trackHeight: 5,
-                                  activeTrackColor: Colors.white,
-                                  inactiveTrackColor: Colors.white24,
-                                  thumbColor: Colors.white,
-                                  overlayColor: Colors.white24,
-                                  thumbShape: const RoundSliderThumbShape(
-                                    enabledThumbRadius: 9,
-                                  ),
-                                ),
-                                child: Slider(
-                                  value: position,
-                                  max: duration,
-                                  onChanged: (value) =>
-                                      setState(() => _tvScrubSeconds = value),
-                                  onChangeEnd: (value) async {
-                                    setState(() => _tvScrubSeconds = null);
-                                    await _player.seek(
-                                      Duration(
-                                        milliseconds: (value * 1000).round(),
+                              child: LayoutBuilder(
+                                builder: (context, constraints) {
+                                  final width = constraints.maxWidth;
+                                  return Stack(
+                                    clipBehavior: Clip.none,
+                                    children: [
+                                      SliderTheme(
+                                        data: SliderTheme.of(context).copyWith(
+                                          trackHeight: 5,
+                                          activeTrackColor: Colors.white,
+                                          inactiveTrackColor: Colors.white24,
+                                          thumbColor: Colors.white,
+                                          overlayColor: Colors.white24,
+                                          thumbShape:
+                                              const RoundSliderThumbShape(
+                                                enabledThumbRadius: 9,
+                                              ),
+                                        ),
+                                        child: Slider(
+                                          value: position,
+                                          max: duration,
+                                          onChangeStart: (value) {
+                                            _showTvControls();
+                                            _beginSeekPreview(value);
+                                          },
+                                          onChanged: (value) {
+                                            setState(
+                                              () => _tvScrubSeconds = value,
+                                            );
+                                            _updateSeekPreview(value);
+                                          },
+                                          onChangeEnd: (value) async {
+                                            setState(
+                                              () => _tvScrubSeconds = null,
+                                            );
+                                            _endSeekPreview();
+                                            await _player.seek(
+                                              Duration(
+                                                milliseconds: (value * 1000)
+                                                    .round(),
+                                              ),
+                                            );
+                                            _showTvControls();
+                                          },
+                                        ),
                                       ),
-                                    );
-                                    _showTvControls();
-                                  },
-                                ),
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: ValueListenableBuilder<
+                                            _SeekPreviewState
+                                          >(
+                                            valueListenable: _seekPreview,
+                                            builder: (context, preview, _) {
+                                              if (!preview.visible) {
+                                                return const SizedBox.shrink();
+                                              }
+                                              final percent = duration <= 0
+                                                  ? 0.0
+                                                  : (preview.timeSec / duration)
+                                                        .clamp(0.0, 1.0);
+                                              final left =
+                                                  (16 +
+                                                          (width - 32) *
+                                                              percent -
+                                                          _SeekPreview.width /
+                                                              2)
+                                                      .clamp(
+                                                        0.0,
+                                                        width -
+                                                            _SeekPreview.width,
+                                                      );
+                                              return Stack(
+                                                clipBehavior: Clip.none,
+                                                children: [
+                                                  Positioned(
+                                                    left: left,
+                                                    bottom: 52,
+                                                    child: _SeekPreview(
+                                                      image: preview.image,
+                                                      timeSec: preview.timeSec,
+                                                    ),
+                                                  ),
+                                                ],
+                                              );
+                                            },
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  );
+                                },
                               ),
                             ),
                             const SizedBox(width: 18),
@@ -3311,6 +3566,107 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 进度条拖动的画面预览状态。用 ValueNotifier 驱动，避免整页重建。
+class _SeekPreviewState {
+  const _SeekPreviewState({
+    this.image,
+    this.timeSec = 0,
+    this.visible = false,
+    this.dx = 0,
+  });
+
+  final Uint8List? image;
+  final double timeSec;
+  final bool visible;
+
+  /// 桌面端指针的横向位置（相对整个控制层），用于把预览放在指针上方。
+  final double dx;
+
+  _SeekPreviewState copyWith({
+    Uint8List? image,
+    double? timeSec,
+    bool? visible,
+    double? dx,
+  }) {
+    return _SeekPreviewState(
+      image: image ?? this.image,
+      timeSec: timeSec ?? this.timeSec,
+      visible: visible ?? this.visible,
+      dx: dx ?? this.dx,
+    );
+  }
+}
+
+/// 拖动进度条时的小画面：16:9 截图 + 目标时间。
+class _SeekPreview extends StatelessWidget {
+  const _SeekPreview({required this.image, required this.timeSec});
+
+  final Uint8List? image;
+  final double timeSec;
+
+  static const width = 176.0;
+  static const height = width * 9 / 16;
+
+  @override
+  Widget build(BuildContext context) {
+    return IgnorePointer(
+      child: Container(
+        width: width,
+        decoration: BoxDecoration(
+          color: const Color(0xE6000000),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white24, width: 0.8),
+          boxShadow: const [
+            BoxShadow(
+              color: Colors.black54,
+              blurRadius: 12,
+              offset: Offset(0, 4),
+            ),
+          ],
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: width,
+              height: height,
+              child: image == null
+                  ? const ColoredBox(
+                      color: Color(0x33000000),
+                      child: Center(
+                        child: Icon(
+                          Icons.image_outlined,
+                          color: Colors.white38,
+                          size: 22,
+                        ),
+                      ),
+                    )
+                  : Image.memory(
+                      image!,
+                      fit: BoxFit.cover,
+                      cacheWidth: 352,
+                      gaplessPlayback: true,
+                    ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Text(
+                _PlayerPageState._clockText(timeSec),
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 11.5,
+                  fontFeatures: [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -3927,38 +4283,90 @@ class _MobilePlayerControlsState extends State<_MobilePlayerControls> {
               ),
             ),
             Expanded(
-              child: SizedBox(
-                height: 28,
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 3,
-                    activeTrackColor: Colors.white,
-                    inactiveTrackColor: Colors.white24,
-                    thumbColor: Colors.white,
-                    overlayColor: Colors.white24,
-                    thumbShape: const RoundSliderThumbShape(
-                      enabledThumbRadius: 6,
-                    ),
-                    overlayShape: const RoundSliderOverlayShape(
-                      overlayRadius: 16,
-                    ),
-                  ),
-                  child: Slider(
-                    value: position,
-                    max: max,
-                    onChangeStart: (_) => _hideTimer?.cancel(),
-                    onChanged: (value) => setState(() => _scrubSeconds = value),
-                    onChangeEnd: (value) {
-                      setState(() => _scrubSeconds = null);
-                      unawaited(
-                        _player.seek(
-                          Duration(milliseconds: (value * 1000).round()),
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final width = constraints.maxWidth;
+                  return Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      SizedBox(
+                        height: 28,
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 3,
+                            activeTrackColor: Colors.white,
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: Colors.white,
+                            overlayColor: Colors.white24,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 6,
+                            ),
+                            overlayShape: const RoundSliderOverlayShape(
+                              overlayRadius: 16,
+                            ),
+                          ),
+                          child: Slider(
+                            value: position,
+                            max: max,
+                            onChangeStart: (value) {
+                              _hideTimer?.cancel();
+                              widget.page._beginSeekPreview(value);
+                            },
+                            onChanged: (value) {
+                              setState(() => _scrubSeconds = value);
+                              widget.page._updateSeekPreview(value);
+                            },
+                            onChangeEnd: (value) {
+                              setState(() => _scrubSeconds = null);
+                              widget.page._endSeekPreview();
+                              unawaited(
+                                _player.seek(
+                                  Duration(
+                                    milliseconds: (value * 1000).round(),
+                                  ),
+                                ),
+                              );
+                              _scheduleHide();
+                            },
+                          ),
                         ),
-                      );
-                      _scheduleHide();
-                    },
-                  ),
-                ),
+                      ),
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          child: ValueListenableBuilder<_SeekPreviewState>(
+                            valueListenable: widget.page._seekPreview,
+                            builder: (context, preview, _) {
+                              if (!preview.visible) {
+                                return const SizedBox.shrink();
+                              }
+                              final percent = max <= 0
+                                  ? 0.0
+                                  : (preview.timeSec / max).clamp(0.0, 1.0);
+                              final left =
+                                  (16 +
+                                          (width - 32) * percent -
+                                          _SeekPreview.width / 2)
+                                      .clamp(0.0, width - _SeekPreview.width);
+                              return Stack(
+                                clipBehavior: Clip.none,
+                                children: [
+                                  Positioned(
+                                    left: left,
+                                    bottom: 34,
+                                    child: _SeekPreview(
+                                      image: preview.image,
+                                      timeSec: preview.timeSec,
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
             Text(
