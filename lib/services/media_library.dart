@@ -60,6 +60,7 @@ class MediaLibrary extends ChangeNotifier {
   String danmakuBaseUrl = DanmakuService.builtinBaseUrl;
   bool danmakuDandanplayEnabled = true;
   bool danmakuCustomEnabled = true;
+  bool danmakuBilibiliEnabled = true;
 
   /// TMDB 是否可用：用户配置了 key，或存在内置 key（开箱即用）。
   bool get hasTmdb =>
@@ -970,6 +971,8 @@ class MediaLibrary extends ChangeNotifier {
           (await _store.read('framelet.danmaku.dandanplay.enabled')) != '0';
       danmakuCustomEnabled =
           (await _store.read('framelet.danmaku.custom.enabled')) != '0';
+      danmakuBilibiliEnabled =
+          (await _store.read('framelet.danmaku.bilibili.enabled')) != '0';
       await _cleanupLegacyDanmakuSettings();
       final auto = await _store.read('framelet.scrape.auto');
       // 未设置过时默认开启
@@ -977,6 +980,7 @@ class MediaLibrary extends ChangeNotifier {
       UpdateService.proxyAddress = scrapeProxy;
       DanmakuService.dandanplayEnabled = danmakuDandanplayEnabled;
       DanmakuService.customEnabled = danmakuCustomEnabled;
+      DanmakuService.bilibiliEnabled = danmakuBilibiliEnabled;
       DanmakuService.baseUrl = danmakuBaseUrl;
       DanmakuService.proxyAddress = ScraperService.proxyAddress;
       SkipMarksService.proxyAddress = ScraperService.proxyAddress;
@@ -1067,6 +1071,7 @@ class MediaLibrary extends ChangeNotifier {
     await _cleanupLegacyDanmakuSettings();
     DanmakuService.dandanplayEnabled = danmakuDandanplayEnabled;
     DanmakuService.customEnabled = danmakuCustomEnabled;
+    DanmakuService.bilibiliEnabled = danmakuBilibiliEnabled;
     DanmakuService.baseUrl = danmakuBaseUrl;
     DanmakuService.proxyAddress = ScraperService.proxyAddress;
     DanmakuService.clearCache();
@@ -1089,6 +1094,17 @@ class MediaLibrary extends ChangeNotifier {
     danmakuCustomEnabled = value;
     await _store.write('framelet.danmaku.custom.enabled', value ? '1' : '0');
     DanmakuService.customEnabled = value;
+    DanmakuService.clearCache();
+    notifyListeners();
+  }
+
+  Future<void> setDanmakuBilibiliEnabled(bool value) async {
+    danmakuBilibiliEnabled = value;
+    await _store.write(
+      'framelet.danmaku.bilibili.enabled',
+      value ? '1' : '0',
+    );
+    DanmakuService.bilibiliEnabled = value;
     DanmakuService.clearCache();
     notifyListeners();
   }

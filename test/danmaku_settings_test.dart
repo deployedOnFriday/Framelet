@@ -21,17 +21,20 @@ void main() {
   late String originalBaseUrl;
   late bool originalDandanplayEnabled;
   late bool originalCustomEnabled;
+  late bool originalBilibiliEnabled;
 
   setUp(() {
     originalBaseUrl = DanmakuService.baseUrl;
     originalDandanplayEnabled = DanmakuService.dandanplayEnabled;
     originalCustomEnabled = DanmakuService.customEnabled;
+    originalBilibiliEnabled = DanmakuService.bilibiliEnabled;
   });
 
   tearDown(() {
     DanmakuService.baseUrl = originalBaseUrl;
     DanmakuService.dandanplayEnabled = originalDandanplayEnabled;
     DanmakuService.customEnabled = originalCustomEnabled;
+    DanmakuService.bilibiliEnabled = originalBilibiliEnabled;
   });
 
   group('内置弹幕地址', () {
@@ -182,7 +185,7 @@ void main() {
       expect(DanmakuService.baseUrl, DanmakuService.builtinBaseUrl);
     });
 
-    test('两个弹幕源默认都开启', () async {
+    test('三个弹幕源默认都开启', () async {
       final library = MediaLibrary(
         store: _MemoryCredentialStore(),
         db: MemoryFrameletStore(),
@@ -191,8 +194,10 @@ void main() {
 
       expect(library.danmakuDandanplayEnabled, isTrue);
       expect(library.danmakuCustomEnabled, isTrue);
+      expect(library.danmakuBilibiliEnabled, isTrue);
       expect(DanmakuService.enabledBackends, [
         DanmakuBackend.dandanplay,
+        DanmakuBackend.bilibili,
         DanmakuBackend.custom,
       ]);
     });
@@ -204,15 +209,38 @@ void main() {
 
       await library.setDanmakuCustomEnabled(false);
       expect(store.values['framelet.danmaku.custom.enabled'], '0');
-      expect(DanmakuService.enabledBackends, [DanmakuBackend.dandanplay]);
+      expect(DanmakuService.enabledBackends, [
+        DanmakuBackend.dandanplay,
+        DanmakuBackend.bilibili,
+      ]);
 
       final reopened = MediaLibrary(store: store, db: MemoryFrameletStore());
       await reopened.load();
       expect(reopened.danmakuCustomEnabled, isFalse);
-      expect(DanmakuService.enabledBackends, [DanmakuBackend.dandanplay]);
+      expect(DanmakuService.enabledBackends, [
+        DanmakuBackend.dandanplay,
+        DanmakuBackend.bilibili,
+      ]);
     });
 
-    test('两个源都关掉时视为未配置', () async {
+    test('可以单独关闭 B 站源并持久化', () async {
+      final store = _MemoryCredentialStore();
+      final library = MediaLibrary(store: store, db: MemoryFrameletStore());
+      await library.load();
+
+      await library.setDanmakuBilibiliEnabled(false);
+      expect(store.values['framelet.danmaku.bilibili.enabled'], '0');
+      expect(DanmakuService.enabledBackends, [
+        DanmakuBackend.dandanplay,
+        DanmakuBackend.custom,
+      ]);
+
+      final reopened = MediaLibrary(store: store, db: MemoryFrameletStore());
+      await reopened.load();
+      expect(reopened.danmakuBilibiliEnabled, isFalse);
+    });
+
+    test('所有源都关掉时视为未配置', () async {
       final library = MediaLibrary(
         store: _MemoryCredentialStore(),
         db: MemoryFrameletStore(),
@@ -220,6 +248,7 @@ void main() {
       await library.load();
 
       await library.setDanmakuDandanplayEnabled(false);
+      await library.setDanmakuBilibiliEnabled(false);
       await library.setDanmakuCustomEnabled(false);
 
       expect(DanmakuService.configured, isFalse);

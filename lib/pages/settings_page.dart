@@ -1328,6 +1328,46 @@ class _SettingsPageState extends State<SettingsPage>
                 borderRadius: BorderRadius.circular(15),
                 border: Border.all(color: context.colors.border),
               ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'B 站直连',
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '按剧名搜索 B 站番剧 / 国创，再拉取对应集数的官方弹幕。'
+                          '适合弹弹play 还没收录的长篇连载动画，需要能访问 bilibili.com。',
+                          style: TextStyle(
+                            color: context.colors.muted,
+                            fontSize: 12.5,
+                            height: 1.6,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Switch(
+                    key: const ValueKey('danmaku-bilibili-switch'),
+                    value: library.danmakuBilibiliEnabled,
+                    onChanged: library.setDanmakuBilibiliEnabled,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: context.colors.surface,
+                borderRadius: BorderRadius.circular(15),
+                border: Border.all(color: context.colors.border),
+              ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -1365,9 +1405,9 @@ class _SettingsPageState extends State<SettingsPage>
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '两个源可以同时开启：弹弹直连负责速度和动漫覆盖，'
-                    '自建源（LogVar / 御坂）补充国产剧和平台源，结果会合并展示。'
-                    '地址留空使用内置服务。',
+                    '三个源可以同时开启：弹弹直连负责速度和动漫覆盖，'
+                    'B 站直连补长篇连载，自建源（LogVar / 御坂）补充国产剧和平台源，'
+                    '结果会合并展示。地址留空使用内置服务。',
                     style: TextStyle(
                       color: context.colors.muted,
                       fontSize: 12.5,

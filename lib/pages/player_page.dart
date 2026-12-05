@@ -1244,13 +1244,19 @@ class _PlayerPageState extends State<PlayerPage> {
           MediaLibrary.officialTitleOf(aggregated) ?? aggregated.title,
         );
         episodeNumber = MediaLibrary.episodeNumberOfVideo(_current) ?? 1;
+        final alternates = _danmakuAlternates(query, episodeNumber);
+        final alternatesLabel = alternates
+            .map((item) => '${item.anime}#${item.episode}')
+            .join(' / ');
         _debugLog(
           '弹幕搜索: query="$query" episode=$episodeNumber '
+          'alternates=[$alternatesLabel] '
           'sources=${DanmakuService.enabledBackends.map((item) => item.name).join('+')}',
         );
         candidates = await DanmakuService.searchEpisodes(
           anime: query,
           episode: episodeNumber,
+          alternates: alternates,
         );
         _debugLog('弹幕搜索完成: ${candidates.length} 个源');
         if (!mounted) return;
@@ -1320,6 +1326,48 @@ class _PlayerPageState extends State<PlayerPage> {
     } finally {
       if (mounted) setState(() => _loadingDanmaku = false);
     }
+  }
+
+  /// 篇章式动画（如《凡人修仙传》按风起天南 / 魔道争锋…拆分）在弹幕库里
+  /// 常按「篇章标题 + 篇章内集号」收录。主查询用整剧名 + 文件集号，
+  /// 这里补充篇章目录名与播放列表内的集号作为候选。
+  List<DanmakuQuery> _danmakuAlternates(String baseTitle, int episode) {
+    final localEpisode = _currentIndex + 1;
+    final folderTitle = _danmakuFolderTitle(_current.path, baseTitle);
+    // 只带篇章标题回退。不要用「整剧名 + 篇章内集号」：在按绝对集号
+    // 收录的源里，它会命中同一部剧的另一篇章（例如第 27 集），弹幕对不上。
+    final candidates = <DanmakuQuery>[
+      if (folderTitle != null) DanmakuQuery(folderTitle, localEpisode),
+      if (folderTitle != null) DanmakuQuery(folderTitle, episode),
+    ];
+    final seen = <String>{'$baseTitle|$episode'};
+    final result = <DanmakuQuery>[];
+    for (final item in candidates) {
+      if (item.episode <= 0) continue;
+      if (!seen.add(item.key)) continue;
+      result.add(item);
+      // 空结果时两个源都要把这些候选跑一遍，最多补 3 个，避免拖慢加载。
+      if (result.length >= 3) break;
+    }
+    return result;
+  }
+
+  /// 取文件所在目录名作为篇章标题；纯季号目录和整剧目录没有额外信息。
+  static String? _danmakuFolderTitle(String path, String baseTitle) {
+    final parts = path
+        .split(RegExp(r'[\\/]'))
+        .where((segment) => segment.isNotEmpty)
+        .toList();
+    if (parts.length < 2) return null;
+    final cleaned = WebDavService.cleanTitle(parts[parts.length - 2]).trim();
+    if (cleaned.length < 2 || cleaned == baseTitle) return null;
+    if (RegExp(
+      r'^(第\s*[0-9一二三四五六七八九十]+\s*季|season\s*\d+|s\d{1,2})$',
+      caseSensitive: false,
+    ).hasMatch(cleaned)) {
+      return null;
+    }
+    return cleaned;
   }
 
   /// 「暂无弹幕」解释只短暂停留，不按进度常驻到片尾。
