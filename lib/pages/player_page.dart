@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -97,6 +101,19 @@ class _PlayerPageState extends State<PlayerPage> {
   DateTime _lastSeekPreviewAt = DateTime.fromMillisecondsSinceEpoch(0);
   int _seekPreviewGeneration = 0;
   bool _seekPreviewDragging = false;
+
+  /// 桌面端预生成的缩略图条：隐藏播放器按间隔抽帧，悬停按时间取最近一张。
+  Player? _previewPlayer;
+  VideoController? _previewController;
+  Timer? _thumbStartTimer;
+  bool _thumbGenerating = false;
+  int _thumbGeneration = 0;
+  String? _thumbVideoKey;
+  Directory? _previewFramesDir;
+  double? _previewFrameInterval;
+  int _previewFrameCount = 0;
+  static const _previewMaxFrames = 120;
+  static const _previewMinInterval = 8.0;
 
   /// 常驻播放器会保留上一段视频的状态。新文件真正 open 完成前，
   /// 忽略 position/duration/completed 等旧事件，避免把上一集当成当前集。
@@ -413,6 +430,7 @@ class _PlayerPageState extends State<PlayerPage> {
         }
       });
     }
+    _scheduleThumbnailGeneration();
   }
 
   /// 启动时恢复上次的音量与静音状态（「记住音量」开启时）。
@@ -470,6 +488,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _danmakuHintTimer?.cancel();
     _seekPreviewTimer?.cancel();
     _seekPreview.dispose();
+    _stopThumbnailGeneration(immediate: true);
     _outroCountdownTimer?.cancel();
     _outroCountdown.dispose();
     _skipPrompt.dispose();
@@ -895,6 +914,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _subtitleDiscoveryDone = false;
     });
     _resetSeekPreview();
+    _stopThumbnailGeneration();
     _title.value = _headerTitle;
     unawaited(_loadSkipMarks());
     if (osd != null) _showOsd(osd);
@@ -1580,6 +1600,286 @@ class _PlayerPageState extends State<PlayerPage> {
     if (mounted) {
       _seekPreview.value = const _SeekPreviewState();
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 桌面端预生成缩略图条（悬停预览）
+  // ---------------------------------------------------------------------------
+
+  /// 解析条目的实际播放地址与请求头；主播放器和预览取帧共用同一套逻辑。
+  Future<({String url, Map<String, String> headers})?> _resolveMediaTarget(
+    ScannedVideo video,
+  ) async {
+    final library = MediaLibrary.instance;
+    final source = library.sourceById(video.sourceId);
+    final password = library.passwordOf(video.sourceId);
+    if (source == null || (source.requiresPassword && password == null)) {
+      return null;
+    }
+    final authPassword = password ?? '';
+    var mediaUrl = Uri.file(video.path).toString();
+    final headers = <String, String>{};
+    if (source.isJellyfin) {
+      final target = await JellyfinService.playUrl(
+        source,
+        authPassword,
+        video.path,
+      );
+      mediaUrl = target.url.toString();
+    } else if (source.isSmb) {
+      mediaUrl = video.path.replaceAll('/', r'\');
+    } else if (!source.isLocal) {
+      final playTarget = await WebDavService.resolvePlayUrl(source, video.path);
+      mediaUrl = playTarget.url.toString();
+      headers['Authorization'] = WebDavService.authHeader(
+        source.username,
+        authPassword,
+      );
+      if (playTarget.hostHeader != null) {
+        headers['Host'] = playTarget.hostHeader!;
+      }
+    }
+    return (url: mediaUrl, headers: headers);
+  }
+
+  Future<Player?> _ensurePreviewPlayer() async {
+    final existing = _previewPlayer;
+    if (existing != null) return existing;
+    final player = Player();
+    final controller = VideoController(player);
+    await player.setVolume(0);
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      // 和主播放器一样禁用系统代理；预览用软解，避免和主画面抢 GPU。
+      try {
+        await platform.setProperty('http-proxy', '');
+      } catch (_) {}
+      try {
+        await platform.setProperty('hwdec', 'no');
+      } catch (_) {}
+    }
+    if (!mounted) {
+      unawaited(player.dispose());
+      return null;
+    }
+    setState(() {
+      _previewPlayer = player;
+      _previewController = controller;
+    });
+    // 隐藏的 Video 需要一帧时间挂上纹理，之后 screenshot 才能取到画面。
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+    return player;
+  }
+
+  void _scheduleThumbnailGeneration() {
+    if (!mounted ||
+        _isTv ||
+        _useTouchControls(context) ||
+        _durationSec < 10) {
+      return;
+    }
+    final key = '${_current.sourceId}|${_current.path}';
+    if (_thumbVideoKey == key) return;
+    _thumbVideoKey = key;
+    _thumbStartTimer?.cancel();
+    _thumbStartTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) unawaited(_startThumbnailGeneration());
+    });
+  }
+
+  Future<void> _startThumbnailGeneration() async {
+    if (!mounted ||
+        _thumbGenerating ||
+        _isTv ||
+        _useTouchControls(context) ||
+        _durationSec < 10) {
+      return;
+    }
+    final generation = ++_thumbGeneration;
+    _thumbGenerating = true;
+    final video = _current;
+    final duration = _durationSec;
+    try {
+      final dir = await ThumbnailService.previewDirectory(
+        video.sourceId,
+        video.path,
+      );
+      if (dir == null || !mounted || generation != _thumbGeneration) return;
+      final interval = math.max(
+        _previewMinInterval,
+        duration / _previewMaxFrames,
+      );
+      final count = math.max(
+        1,
+        math.min(_previewMaxFrames, (duration / interval).ceil()),
+      );
+      _previewFramesDir = dir;
+      _previewFrameInterval = interval;
+      _previewFrameCount = count;
+      final metaFile = File(
+        '${dir.path}${Platform.pathSeparator}meta.json',
+      );
+      var complete = false;
+      if (await metaFile.exists()) {
+        try {
+          final meta = jsonDecode(await metaFile.readAsString());
+          complete =
+              meta is Map &&
+              (meta['duration'] as num?)?.round() == duration.round() &&
+              (meta['count'] as num?)?.toInt() == count &&
+              meta['done'] == true;
+        } catch (_) {}
+      }
+      if (complete) return;
+      final target = await _resolveMediaTarget(video);
+      if (target == null || !mounted || generation != _thumbGeneration) {
+        return;
+      }
+      final player = await _ensurePreviewPlayer();
+      if (player == null || !mounted || generation != _thumbGeneration) {
+        return;
+      }
+      await player.open(
+        Media(target.url, httpHeaders: target.headers),
+        play: false,
+      );
+      await player.pause();
+      final readyDeadline = DateTime.now().add(const Duration(seconds: 20));
+      while (DateTime.now().isBefore(readyDeadline)) {
+        if (!mounted || generation != _thumbGeneration) return;
+        if (player.state.duration > Duration.zero) break;
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+      }
+      if (player.state.duration <= Duration.zero) {
+        _debugLog('预览缩略图：隐藏播放器未就绪');
+        return;
+      }
+
+      // 先稀疏生成约 24 张覆盖全片，悬停早期也能显示。
+      final indices = <int>[];
+      final seen = <int>{};
+      final coarseStep = math.max(1, (count / 24).ceil());
+      for (var i = 0; i < count; i += coarseStep) {
+        if (seen.add(i)) indices.add(i);
+      }
+      for (var i = 0; i < count; i++) {
+        if (seen.add(i)) indices.add(i);
+      }
+
+      var failures = 0;
+      for (final index in indices) {
+        if (!mounted || generation != _thumbGeneration) return;
+        final file = File('${dir.path}${Platform.pathSeparator}$index.jpg');
+        if (await file.exists()) continue;
+        final seconds = (index * interval).clamp(0.0, duration - 0.5);
+        try {
+          await player.seek(
+            Duration(milliseconds: (seconds * 1000).round()),
+          );
+        } catch (_) {
+          failures++;
+          if (failures >= 6) break;
+          continue;
+        }
+        final deadline = DateTime.now().add(const Duration(seconds: 2));
+        while (DateTime.now().isBefore(deadline)) {
+          if (!mounted || generation != _thumbGeneration) return;
+          final pos = player.state.position.inMilliseconds / 1000;
+          if ((pos - seconds).abs() <= 2.5) break;
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        final raw = await player.screenshot(format: 'image/jpeg');
+        if (raw == null || raw.isEmpty) {
+          failures++;
+          if (failures >= 6) break;
+          continue;
+        }
+        failures = 0;
+        // 完整分辨率截图单张上百 KB，缩到 320px 宽后体积降到十几 KB。
+        final bytes = await compute(_encodePreviewThumbnail, raw);
+        // 先写临时文件再改名，避免悬停时读到写了一半的 jpg。
+        final temp = File('${file.path}.tmp');
+        await temp.writeAsBytes(bytes, flush: true);
+        await temp.rename(file.path);
+        // 用户正停着鼠标时，新帧写好后也立即刷新预览。
+        if (mounted &&
+            generation == _thumbGeneration &&
+            _seekPreview.value.visible &&
+            !_seekPreviewDragging) {
+          _showHoverPreview(
+            _seekPreview.value.timeSec,
+            dx: _seekPreview.value.dx,
+          );
+        }
+      }
+      if (mounted && generation == _thumbGeneration) {
+        await metaFile.writeAsString(
+          jsonEncode({
+            'duration': duration.round(),
+            'count': count,
+            'interval': interval,
+            'done': true,
+          }),
+        );
+        _debugLog('预览缩略图生成完成：$count 张');
+      }
+    } catch (error) {
+      _debugLog('预览缩略图生成失败：$error');
+    } finally {
+      if (generation == _thumbGeneration) {
+        _thumbGenerating = false;
+      }
+    }
+  }
+
+  void _stopThumbnailGeneration({bool immediate = false}) {
+    _thumbStartTimer?.cancel();
+    _thumbStartTimer = null;
+    _thumbGeneration++;
+    _thumbGenerating = false;
+    _thumbVideoKey = null;
+    _previewFramesDir = null;
+    _previewFrameInterval = null;
+    _previewFrameCount = 0;
+    final player = _previewPlayer;
+    _previewPlayer = null;
+    _previewController = null;
+    if (player == null) return;
+    if (immediate) {
+      unawaited(player.dispose());
+    } else {
+      // 等这一帧重建把隐藏的 Video 摘掉再释放播放器。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        unawaited(player.dispose());
+      });
+    }
+  }
+
+  String? _previewPathFor(double seconds) {
+    final dir = _previewFramesDir;
+    final interval = _previewFrameInterval;
+    final count = _previewFrameCount;
+    if (dir == null || interval == null || count <= 0) return null;
+    final target = (seconds / interval).round().clamp(0, count - 1);
+    for (var offset = 0; offset <= 4; offset++) {
+      for (final index in [target - offset, target + offset]) {
+        if (index < 0 || index >= count) continue;
+        final file = File('${dir.path}${Platform.pathSeparator}$index.jpg');
+        if (file.existsSync()) return file.path;
+      }
+    }
+    return null;
+  }
+
+  void _showHoverPreview(double seconds, {required double dx}) {
+    if (!mounted || _durationSec <= 0) return;
+    final time = seconds.clamp(0.0, _durationSec);
+    _seekPreview.value = _SeekPreviewState(
+      imagePath: _previewPathFor(time),
+      timeSec: time,
+      visible: true,
+      dx: dx,
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -2860,6 +3160,21 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
             ),
           ),
+          // 隐藏的预览播放器需要一块纹理才能 screenshot；放在左上角 2x2，
+          // 不参与交互，也不影响主画面。
+          if (!touch && !_isTv && _previewController != null)
+            Positioned(
+              left: 0,
+              top: 0,
+              width: 2,
+              height: 2,
+              child: IgnorePointer(
+                child: Video(
+                  controller: _previewController!,
+                  controls: (state) => const SizedBox.shrink(),
+                ),
+              ),
+            ),
           // 手机控制层放在 Video 外层，确保永远盖在视频、字幕和 media_kit
           // 自带的触摸层之上；只改 controls 子树时部分 Android 设备会
           // 被播放器内部的手势层压住，导致按钮和进度条点不到。
@@ -3013,31 +3328,59 @@ class _PlayerPageState extends State<PlayerPage> {
         clipBehavior: Clip.none,
         children: [
           Positioned.fill(
-            child: Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerDown: (_) {
-                _seekPreviewDragging = true;
-              },
-              onPointerMove: (event) {
-                if (!_seekPreviewDragging || _durationSec <= 0) return;
+            child: MouseRegion(
+              opaque: false,
+              // 只监听进度条所在的顶部区域，避免悬停底部按钮时也弹预览。
+              onHover: (event) {
+                if (_seekPreviewDragging ||
+                    _durationSec <= 0 ||
+                    event.localPosition.dy > 64) {
+                  return;
+                }
                 final width = MediaQuery.sizeOf(context).width;
                 final trackWidth = (width - 32).clamp(1.0, double.infinity);
                 final percent = ((event.localPosition.dx - 16) / trackWidth)
                     .clamp(0.0, 1.0);
-                _updateSeekPreview(
+                _showHoverPreview(
                   _durationSec * percent,
                   dx: event.localPosition.dx,
                 );
               },
-              onPointerUp: (_) {
-                _seekPreviewDragging = false;
-                _endSeekPreview();
+              onExit: (_) {
+                if (!_seekPreviewDragging) _endSeekPreview();
               },
-              onPointerCancel: (_) {
-                _seekPreviewDragging = false;
-                _endSeekPreview();
-              },
-              child: const SizedBox.expand(),
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: (event) {
+                  if (event.localPosition.dy <= 64) {
+                    _seekPreviewDragging = true;
+                  }
+                },
+                onPointerMove: (event) {
+                  if (!_seekPreviewDragging ||
+                      _durationSec <= 0 ||
+                      event.localPosition.dy > 64) {
+                    return;
+                  }
+                  final width = MediaQuery.sizeOf(context).width;
+                  final trackWidth = (width - 32).clamp(1.0, double.infinity);
+                  final percent = ((event.localPosition.dx - 16) / trackWidth)
+                      .clamp(0.0, 1.0);
+                  _updateSeekPreview(
+                    _durationSec * percent,
+                    dx: event.localPosition.dx,
+                  );
+                },
+                onPointerUp: (_) {
+                  _seekPreviewDragging = false;
+                  _endSeekPreview();
+                },
+                onPointerCancel: (_) {
+                  _seekPreviewDragging = false;
+                  _endSeekPreview();
+                },
+                child: const SizedBox.expand(),
+              ),
             ),
           ),
           Positioned.fill(
@@ -3059,6 +3402,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         bottom: 112,
                         child: _SeekPreview(
                           image: preview.image,
+                          imagePath: preview.imagePath,
                           timeSec: preview.timeSec,
                         ),
                       ),
@@ -3251,6 +3595,8 @@ class _PlayerPageState extends State<PlayerPage> {
                                                     bottom: 52,
                                                     child: _SeekPreview(
                                                       image: preview.image,
+                                                      imagePath:
+                                                          preview.imagePath,
                                                       timeSec: preview.timeSec,
                                                     ),
                                                   ),
@@ -3574,12 +3920,16 @@ class _PlayerPageState extends State<PlayerPage> {
 class _SeekPreviewState {
   const _SeekPreviewState({
     this.image,
+    this.imagePath,
     this.timeSec = 0,
     this.visible = false,
     this.dx = 0,
   });
 
   final Uint8List? image;
+
+  /// 预生成缩略图的文件路径；悬停时直接读缓存，不 seek 主播放器。
+  final String? imagePath;
   final double timeSec;
   final bool visible;
 
@@ -3594,6 +3944,7 @@ class _SeekPreviewState {
   }) {
     return _SeekPreviewState(
       image: image ?? this.image,
+      imagePath: imagePath,
       timeSec: timeSec ?? this.timeSec,
       visible: visible ?? this.visible,
       dx: dx ?? this.dx,
@@ -3603,13 +3954,25 @@ class _SeekPreviewState {
 
 /// 拖动进度条时的小画面：16:9 截图 + 目标时间。
 class _SeekPreview extends StatelessWidget {
-  const _SeekPreview({required this.image, required this.timeSec});
+  const _SeekPreview({
+    required this.image,
+    required this.timeSec,
+    this.imagePath,
+  });
 
   final Uint8List? image;
+  final String? imagePath;
   final double timeSec;
 
   static const width = 176.0;
   static const height = width * 9 / 16;
+
+  static const _placeholder = ColoredBox(
+    color: Color(0x33000000),
+    child: Center(
+      child: Icon(Icons.image_outlined, color: Colors.white38, size: 22),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -3635,23 +3998,22 @@ class _SeekPreview extends StatelessWidget {
             SizedBox(
               width: width,
               height: height,
-              child: image == null
-                  ? const ColoredBox(
-                      color: Color(0x33000000),
-                      child: Center(
-                        child: Icon(
-                          Icons.image_outlined,
-                          color: Colors.white38,
-                          size: 22,
-                        ),
-                      ),
-                    )
-                  : Image.memory(
+              child: image != null
+                  ? Image.memory(
                       image!,
                       fit: BoxFit.cover,
                       cacheWidth: 352,
                       gaplessPlayback: true,
-                    ),
+                    )
+                  : imagePath != null
+                  ? Image.file(
+                      File(imagePath!),
+                      fit: BoxFit.cover,
+                      cacheWidth: 352,
+                      gaplessPlayback: true,
+                      errorBuilder: (_, _, _) => _placeholder,
+                    )
+                  : _placeholder,
             ),
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
@@ -4355,6 +4717,7 @@ class _MobilePlayerControlsState extends State<_MobilePlayerControls> {
                                     bottom: 34,
                                     child: _SeekPreview(
                                       image: preview.image,
+                                      imagePath: preview.imagePath,
                                       timeSec: preview.timeSec,
                                     ),
                                   ),
@@ -4680,6 +5043,18 @@ class _BackButton extends StatelessWidget {
         ),
       ),
     );
+  }
+}
+
+/// 把截图缩到 320px 宽并存成小 JPEG；在独立 isolate 里执行，避免卡 UI。
+Uint8List _encodePreviewThumbnail(Uint8List source) {
+  try {
+    final decoded = img.decodeJpg(source);
+    if (decoded == null) return source;
+    final resized = img.copyResize(decoded, width: 320);
+    return Uint8List.fromList(img.encodeJpg(resized, quality: 80));
+  } catch (_) {
+    return source;
   }
 }
 

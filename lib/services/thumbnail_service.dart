@@ -58,6 +58,39 @@ class ThumbnailService {
     }
   }
 
+  /// 进度条预览帧目录：按「源 + 视频路径」哈希分目录，保留最近 14 天。
+  static Future<Directory?> previewDirectory(
+    String sourceId,
+    String videoPath,
+  ) async {
+    try {
+      final support = await getApplicationSupportDirectory();
+      final root = Directory(
+        '${support.path}${Platform.pathSeparator}preview',
+      );
+      await root.create(recursive: true);
+      final cutoff = DateTime.now().subtract(const Duration(days: 14));
+      await for (final entity in root.list(followLinks: false)) {
+        if (entity is! Directory) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoff)) {
+            await entity.delete(recursive: true);
+          }
+        } catch (_) {
+          // 单个目录清理失败不影响新缓存。
+        }
+      }
+      final dir = Directory(
+        '${root.path}${Platform.pathSeparator}${_keyOf(sourceId, videoPath)}',
+      );
+      await dir.create(recursive: true);
+      return dir;
+    } catch (_) {
+      return null;
+    }
+  }
+
   static String _keyOf(String sourceId, String videoPath) =>
       sha1.convert(utf8.encode('$sourceId|$videoPath')).toString();
 
