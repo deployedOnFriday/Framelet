@@ -1651,12 +1651,19 @@ class _PlayerPageState extends State<PlayerPage> {
     final platform = player.platform;
     if (platform is NativePlayer) {
       // 和主播放器一样禁用系统代理；预览用软解，避免和主画面抢 GPU。
-      try {
-        await platform.setProperty('http-proxy', '');
-      } catch (_) {}
-      try {
-        await platform.setProperty('hwdec', 'no');
-      } catch (_) {}
+      for (final entry in const {
+        'http-proxy': '',
+        'hwdec': 'no',
+        // 后台抽帧尽量少占资源：单解码线程 + 小缓存。
+        'vd-lavc-threads': '1',
+        'demuxer-max-bytes': '${16 * 1024 * 1024}',
+        'demuxer-max-back-bytes': '0',
+        'demuxer-readahead-secs': '2',
+      }.entries) {
+        try {
+          await platform.setProperty(entry.key, entry.value);
+        } catch (_) {}
+      }
     }
     if (!mounted) {
       unawaited(player.dispose());
@@ -1705,6 +1712,7 @@ class _PlayerPageState extends State<PlayerPage> {
         video.path,
       );
       if (dir == null || !mounted || generation != _thumbGeneration) return;
+      _debugLog('预览缩略图目录: ${dir.path}');
       final interval = math.max(
         _previewMinInterval,
         duration / _previewMaxFrames,
@@ -1731,6 +1739,7 @@ class _PlayerPageState extends State<PlayerPage> {
         } catch (_) {}
       }
       if (complete) return;
+      _debugLog('预览缩略图开始生成：${duration.round()}s / $count 张');
       final target = await _resolveMediaTarget(video);
       if (target == null || !mounted || generation != _thumbGeneration) {
         return;
@@ -1768,6 +1777,13 @@ class _PlayerPageState extends State<PlayerPage> {
 
       var failures = 0;
       for (final index in indices) {
+        if (!mounted || generation != _thumbGeneration) return;
+        // 主播放器正在缓冲时先让路，避免后台抽帧抢同一路网速。
+        while (mounted &&
+            generation == _thumbGeneration &&
+            _player.state.buffering) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
         if (!mounted || generation != _thumbGeneration) return;
         final file = File('${dir.path}${Platform.pathSeparator}$index.jpg');
         if (await file.exists()) continue;
@@ -1811,6 +1827,8 @@ class _PlayerPageState extends State<PlayerPage> {
             dx: _seekPreview.value.dx,
           );
         }
+        // 每帧之间留一点空隙，降低持续 CPU / 网络占用。
+        await Future<void>.delayed(const Duration(milliseconds: 120));
       }
       if (mounted && generation == _thumbGeneration) {
         await metaFile.writeAsString(
@@ -3332,9 +3350,12 @@ class _PlayerPageState extends State<PlayerPage> {
               opaque: false,
               // 只监听进度条所在的顶部区域，避免悬停底部按钮时也弹预览。
               onHover: (event) {
-                if (_seekPreviewDragging ||
-                    _durationSec <= 0 ||
-                    event.localPosition.dy > 64) {
+                if (_seekPreviewDragging || _durationSec <= 0) return;
+                // 内建进度条在底栏上方约 40~76px 处；只在这一带响应，
+                // 避免悬停底部按钮时也弹预览。
+                if (event.localPosition.dy < 36 ||
+                    event.localPosition.dy > 84) {
+                  _endSeekPreview();
                   return;
                 }
                 final width = MediaQuery.sizeOf(context).width;
@@ -3352,14 +3373,17 @@ class _PlayerPageState extends State<PlayerPage> {
               child: Listener(
                 behavior: HitTestBehavior.translucent,
                 onPointerDown: (event) {
-                  if (event.localPosition.dy <= 64) {
+                  final dy = event.localPosition.dy;
+                  if (dy >= 36 && dy <= 84) {
                     _seekPreviewDragging = true;
                   }
                 },
                 onPointerMove: (event) {
+                  final dy = event.localPosition.dy;
                   if (!_seekPreviewDragging ||
                       _durationSec <= 0 ||
-                      event.localPosition.dy > 64) {
+                      dy < 36 ||
+                      dy > 84) {
                     return;
                   }
                   final width = MediaQuery.sizeOf(context).width;
@@ -3399,7 +3423,8 @@ class _PlayerPageState extends State<PlayerPage> {
                     children: [
                       Positioned(
                         left: left,
-                        bottom: 112,
+                        // 进度条在底栏上方约 76px，预览留 8px 间距。
+                        bottom: 84,
                         child: _SeekPreview(
                           image: preview.image,
                           imagePath: preview.imagePath,
