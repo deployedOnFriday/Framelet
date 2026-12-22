@@ -47,18 +47,44 @@ LogVar、御坂网络弹幕服务都是开源、可自托管的方案（AGPL-3.0
 
 ## 开发
 
-项目自带 Flutter 工具链（`.toolchain/flutter`），在仓库根目录执行：
+项目使用 Flutter `3.47.8`（Dart `^3.13.7`，见 `pubspec.yaml`）。仓库自带对应工具链（`.toolchain/flutter`），在仓库根目录执行：
 
 ```powershell
+.\.toolchain\flutter\bin\flutter.bat --version
 .\.toolchain\flutter\bin\flutter.bat pub get
 .\.toolchain\flutter\bin\flutter.bat analyze
 .\.toolchain\flutter\bin\flutter.bat test
 .\.toolchain\flutter\bin\flutter.bat build windows --release
 ```
 
+如需使用系统安装的 SDK，请安装 Flutter 3.47.8 稳定版并确认 `flutter --version` 与 CI（`.github/workflows/check.yml`、`.github/workflows/release.yml`）一致。不要把 `.toolchain/`、`build/` 或本地路径提交到仓库。
+
 构建产物位于 `build\windows\x64\runner\Release\`。
+
+### 自动检查与发布
+
+- 拉取请求与 `v*` 标签会运行独立检查工作流 `.github/workflows/check.yml`：`flutter pub get`、`flutter analyze`、`flutter test`（Windows 环境，兼容现有截图测试）。
+- 发布工作流 `.github/workflows/release.yml` 依赖检查通过；任一平台打包失败不会阻止其他平台发布，但至少需要一个有效产物。
+- Android 正式包必须配置完整的 release keystore secrets（`FRAMELET_KEYSTORE_BASE64`、`FRAMELET_KEYSTORE_PASSWORD`、`FRAMELET_KEY_ALIAS`、`FRAMELET_KEY_PASSWORD`），缺失时跳过 Android 产物，不会发布调试签名 APK。
+- 缺失平台的产物会在 Release 说明中列出。
+
+### 平台与媒体源支持
+
+| 平台 | 出包方式 | 状态 |
+| --- | --- | --- |
+| Windows | 安装包（Inno Setup）/ 便携 zip | 主要平台，支持本地、WebDAV、SMB、Jellyfin / Emby |
+| Android | APK（需要正式签名） | 手机与电视端界面 |
+| macOS | DMG（ad-hoc 签名） | 桌面界面 |
+
+| 媒体源 | 扫描 | 播放 | 管理/备注 |
+| --- | --- | --- | --- |
+| 本地目录 | 支持 | 支持 | Windows / macOS / Android 本机路径 |
+| WebDAV | 支持 | 支持 | 含目录浏览、重命名、删除与同名字幕发现 |
+| SMB 共享 | 支持 | 支持 | 通过系统 UNC 路径访问 |
+| Jellyfin / Emby | 支持 | 支持 | 继承服务器元数据与图片，支持外挂字幕轨查询 |
 
 ## 数据位置
 
-- 媒体库数据库：应用支持目录下的 `framelet.db`（由 `path_provider` 决定，Windows 通常位于 `%APPDATA%` 下的应用目录）。
-- 旧版本保存在 `flutter_secure_storage` 中的媒体源、扫描缓存和历史会在首次启动时自动迁移，迁移成功后删除旧副本。
+- 媒体库数据库：应用支持目录下的 `framelet.db`（由 `path_provider` 决定，Windows 通常位于 `%APPDATA%` 下的应用目录）。数据库使用 WAL 模式，升级前建议先备份 `framelet.db` 及其 `-wal` / `-shm` 文件。
+- 旧版本保存在 `flutter_secure_storage` 中的媒体源、扫描缓存和历史会在首次启动时自动迁移；迁移按源核验并在同一事务写入完成标记，全部源核验通过后才清理旧副本，损坏或清理失败会在设置页提示并可重试。
+- 扫描失败或只完成部分目录时会保留上次成功的媒体库记录与手动匹配，不会被空结果覆盖。

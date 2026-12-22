@@ -13,16 +13,263 @@ import 'local_media_service.dart';
 import 'scraper_service.dart';
 import 'skip_marks_service.dart';
 import 'smb_service.dart';
+import 'startup_trace.dart';
 import 'update_service.dart';
 import 'webdav_service.dart';
 
-enum ScanStatus { idle, scanning, done, failed }
+enum ScanStatus { idle, scanning, done, partial, failed }
+
+/// 扫描执行器：默认按媒体源类型分派到本地 / Jellyfin / WebDAV 扫描器。
+typedef ScanRunner =
+    Future<ScanResult> Function(
+      MediaSource source,
+      String password,
+      void Function(String message)? onProgress,
+    );
+
+/// 刮削进度快照：进度变化只更新独立 ValueNotifier，不触发全库内容通知。
+class ScrapeProgress {
+  const ScrapeProgress({
+    this.scraping = false,
+    this.done = 0,
+    this.matched = 0,
+    this.total = 0,
+    this.message = '',
+  });
+
+  final bool scraping;
+  final int done;
+  final int matched;
+  final int total;
+  final String message;
+
+  @override
+  bool operator ==(Object other) =>
+      other is ScrapeProgress &&
+      other.scraping == scraping &&
+      other.done == done &&
+      other.matched == matched &&
+      other.total == total &&
+      other.message == message;
+
+  @override
+  int get hashCode => Object.hash(scraping, done, matched, total, message);
+}
+
+enum ScanOutcomeStatus { completed, partial, failed, busy, stale }
+
+/// 一次单源扫描的结果摘要，供同步反馈与设置页展示。
+class ScanOutcome {
+  const ScanOutcome({
+    required this.sourceId,
+    required this.sourceName,
+    required this.status,
+    this.added = 0,
+    this.updated = 0,
+    this.removed = 0,
+    this.preserved = 0,
+    this.failedDirectories = const [],
+    this.truncated = false,
+    this.elapsedMs = 0,
+    this.message = '',
+    this.error,
+  });
+
+  final String sourceId;
+  final String sourceName;
+  final ScanOutcomeStatus status;
+  final int added;
+  final int updated;
+  final int removed;
+  final int preserved;
+  final List<String> failedDirectories;
+  final bool truncated;
+  final int elapsedMs;
+  final String message;
+  final String? error;
+
+  bool get ok =>
+      status == ScanOutcomeStatus.completed ||
+      status == ScanOutcomeStatus.partial;
+
+  Duration get elapsed => Duration(milliseconds: elapsedMs);
+
+  Map<String, Object?> toJson() => {
+    'sourceId': sourceId,
+    'sourceName': sourceName,
+    'status': status.name,
+    'added': added,
+    'updated': updated,
+    'removed': removed,
+    'preserved': preserved,
+    'failedDirectories': failedDirectories,
+    'truncated': truncated,
+    'elapsedMs': elapsedMs,
+    'message': message,
+    'error': error,
+  };
+
+  static ScanOutcome? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final map = raw.cast<String, Object?>();
+    final sourceId = map['sourceId'];
+    if (sourceId is! String) return null;
+    final statusName = map['status'];
+    final status = ScanOutcomeStatus.values
+        .where((item) => item.name == statusName)
+        .firstOrNull;
+    if (status == null) return null;
+    return ScanOutcome(
+      sourceId: sourceId,
+      sourceName: map['sourceName'] as String? ?? sourceId,
+      status: status,
+      added: (map['added'] as num?)?.toInt() ?? 0,
+      updated: (map['updated'] as num?)?.toInt() ?? 0,
+      removed: (map['removed'] as num?)?.toInt() ?? 0,
+      preserved: (map['preserved'] as num?)?.toInt() ?? 0,
+      failedDirectories:
+          (map['failedDirectories'] as List<Object?>? ?? const [])
+              .whereType<String>()
+              .toList(),
+      truncated: map['truncated'] as bool? ?? false,
+      elapsedMs: (map['elapsedMs'] as num?)?.toInt() ?? 0,
+      message: map['message'] as String? ?? '',
+      error: map['error'] as String?,
+    );
+  }
+}
+
+/// 一次同步轮次中单个源的结果。
+class SyncSourceResult {
+  const SyncSourceResult({
+    required this.sourceId,
+    required this.sourceName,
+    required this.status,
+    this.outcome,
+    this.error,
+  });
+
+  final String sourceId;
+  final String sourceName;
+  final ScanOutcomeStatus status;
+  final ScanOutcome? outcome;
+  final String? error;
+
+  bool get ok =>
+      status == ScanOutcomeStatus.completed ||
+      status == ScanOutcomeStatus.partial;
+
+  String get statusLabel => switch (status) {
+    ScanOutcomeStatus.completed => '完成',
+    ScanOutcomeStatus.partial => '部分完成',
+    ScanOutcomeStatus.failed => '失败',
+    ScanOutcomeStatus.busy => '已在执行',
+    ScanOutcomeStatus.stale => '已过期',
+  };
+}
+
+/// 一轮多源同步的逐源结果，供界面明确报告成功/失败源与重试入口。
+class SyncRoundResult {
+  const SyncRoundResult({required this.results});
+
+  final List<SyncSourceResult> results;
+
+  List<SyncSourceResult> get successResults =>
+      results.where((result) => result.ok).toList();
+
+  int get syncedCount =>
+      results.where((result) => result.ok).length;
+
+  int get completedCount => results
+      .where((result) => result.status == ScanOutcomeStatus.completed)
+      .length;
+
+  int get partialCount => results
+      .where((result) => result.status == ScanOutcomeStatus.partial)
+      .length;
+
+  int get failedCount => results
+      .where((result) => result.status == ScanOutcomeStatus.failed)
+      .length;
+
+  List<SyncSourceResult> get failedResults =>
+      results.where((result) => !result.ok).toList();
+
+  int get busyCount => results
+      .where((result) => result.status == ScanOutcomeStatus.busy)
+      .length;
+
+  String get failedSourceNames =>
+      failedResults.map((result) => result.sourceName).join('、');
+}
+
+/// 扫描结果合并计划：用于单测与提交事务。
+class ScanMergePlan {
+  const ScanMergePlan({
+    required this.videos,
+    required this.upserts,
+    required this.deletePaths,
+    required this.added,
+    required this.updated,
+    required this.removed,
+    required this.preserved,
+    required this.complete,
+    required this.failedDirectories,
+    required this.truncated,
+    this.truncationReason,
+  });
+
+  final List<ScannedVideo> videos;
+  final List<ScannedVideo> upserts;
+  final List<String> deletePaths;
+  final int added;
+  final int updated;
+  final int removed;
+  final int preserved;
+  final bool complete;
+  final List<String> failedDirectories;
+  final bool truncated;
+  final String? truncationReason;
+
+  bool get hasChanges => added > 0 || updated > 0 || removed > 0;
+}
+
+/// 刮削任务开始时捕获的写入守卫：只有条目仍存在、文件指纹未变且版本号
+/// 未被手动匹配等操作更新时，刮削结果才能落库。
+class ScrapeWriteSnapshot {
+  const ScrapeWriteSnapshot({
+    required this.sourceId,
+    required this.path,
+    required this.fingerprint,
+    required this.revision,
+  });
+
+  final String sourceId;
+  final String path;
+  final VideoFingerprint fingerprint;
+  final int revision;
+}
 
 /// 媒体库全局状态：媒体源配置、扫描结果与分类视图。
 class MediaLibrary extends ChangeNotifier {
-  MediaLibrary({CredentialStore? store, FrameletStore? db})
+  MediaLibrary({CredentialStore? store, FrameletStore? db, ScanRunner? scanRunner})
     : _store = store ?? CredentialStore(),
-      _db = db ?? FrameletStore.instance;
+      _db = db ?? FrameletStore.instance,
+      _scanRunner = scanRunner ?? _defaultScanRunner;
+
+  static Future<ScanResult> _defaultScanRunner(
+    MediaSource source,
+    String password,
+    void Function(String message)? onProgress,
+  ) {
+    if (source.isFileSystem) {
+      return LocalMediaService.scan(source, onProgress: onProgress);
+    }
+    if (source.isJellyfin) {
+      return JellyfinService.scan(source, password, onProgress: onProgress);
+    }
+    return WebDavService.scan(source, password, onProgress: onProgress);
+  }
 
   static MediaLibrary? _instance;
 
@@ -34,14 +281,22 @@ class MediaLibrary extends ChangeNotifier {
 
   final CredentialStore _store;
   final FrameletStore _db;
+  final ScanRunner _scanRunner;
 
   final List<MediaSource> _sources = [];
   final Map<String, String> _passwords = {};
   final Map<String, List<ScannedVideo>> _videosBySource = {};
   final Map<String, String> _sourceErrors = {};
+  final Map<String, ScanOutcome> _scanOutcomes = {};
+
+  /// 源配置版本：修改目录/地址/账号或删除源时递增，用于丢弃过期扫描结果。
+  final Map<String, int> _sourceGenerations = {};
 
   ScanStatus scanStatus = ScanStatus.idle;
   String scanProgress = '';
+
+  /// 扫描进度单独发布，进度文案变化不会触发媒体库内容通知。
+  final ValueNotifier<String> scanProgressNotifier = ValueNotifier<String>('');
 
   /// 是否有扫描正在进行（手动同步与定时扫描互斥）。
   bool get isScanning => _scanInFlight;
@@ -51,6 +306,18 @@ class MediaLibrary extends ChangeNotifier {
   int scrapeDone = 0;
   int scrapeMatched = 0;
   int scrapeTotal = 0;
+
+  /// 刮削进度单独发布，设置页局部订阅。
+  final ValueNotifier<ScrapeProgress> scrapeProgressNotifier =
+      ValueNotifier<ScrapeProgress>(const ScrapeProgress());
+
+  /// 旧版安全存储迁移过程中遇到的可见提示（损坏、读取失败、清理失败）。
+  String? legacyMigrationWarning;
+  bool _legacyMigrationBusy = false;
+
+  /// 最近一次扫描的结果摘要（按源）。
+  ScanOutcome? outcomeOf(String sourceId) => _scanOutcomes[sourceId];
+  Map<String, ScanOutcome> get scanOutcomes => Map.unmodifiable(_scanOutcomes);
 
   /// 刮削设置（TMDB 密钥与可选代理），保存于安全存储。
   String? scrapeProxy;
@@ -75,18 +342,184 @@ class MediaLibrary extends ChangeNotifier {
   List<MediaSource> get sources => List.unmodifiable(_sources);
 
   /// 聚合结果缓存：byKind / aggregate 都是 O(n) 的正则+排序，
-  /// 首页每次重建要调十几次，必须缓存。失效统一走 notifyListeners。
+  /// 首页每次重建要调十几次，必须缓存。内容变化时才失效。
   final Map<MediaKind, List<ScannedVideo>> _byKindCache = {};
   final Map<String, List<ScannedVideo>> _aggregateCache = {};
+
+  /// 内容版本：媒体内容变化时递增，供首页轮播等缓存判断是否需要重算。
+  int _contentVersion = 0;
+  int get contentVersion => _contentVersion;
+
+  /// 测试用：聚合函数实际执行次数（缓存命中不计）。
+  static int aggregateComputeCount = 0;
 
   @override
   void notifyListeners() {
     _byKindCache.clear();
     _aggregateCache.clear();
+    _contentVersion++;
     super.notifyListeners();
   }
 
-  /// 缓存版 aggregate()：按媒体源缓存，notifyListeners 时统一失效。
+  /// 某个源的内容发生变化：只清理该源的聚合缓存与分类结果，并通知界面。
+  void _notifyContentChanged([String? sourceId]) {
+    if (sourceId == null) {
+      _aggregateCache.clear();
+    } else {
+      _aggregateCache.remove(sourceId);
+    }
+    _byKindCache.clear();
+    _contentVersion++;
+    super.notifyListeners();
+  }
+
+  void _setScanProgress(String message) {
+    scanProgress = message;
+    scanProgressNotifier.value = message;
+  }
+
+  void _publishScrapeProgress() {
+    scrapeProgressNotifier.value = ScrapeProgress(
+      scraping: scraping,
+      done: scrapeDone,
+      matched: scrapeMatched,
+      total: scrapeTotal,
+      message: scrapeProgress,
+    );
+  }
+
+  void _notifyStateOnly() {
+    super.notifyListeners();
+  }
+
+  /// 条目版本号：手动匹配/文件替换后递增，旧刮削任务据此丢弃过期结果。
+  final Map<String, int> _videoRevisions = {};
+  final Map<String, Future<void>> _sourceCommitLocks = {};
+
+  String _revisionKey(String sourceId, String path) => '$sourceId\u0000$path';
+
+  int _revisionOf(String sourceId, String path) =>
+      _videoRevisions[_revisionKey(sourceId, path)] ?? 0;
+
+  void _bumpVideoRevision(String sourceId, String path) {
+    final key = _revisionKey(sourceId, path);
+    _videoRevisions[key] = (_videoRevisions[key] ?? 0) + 1;
+  }
+
+  /// 同一媒体源的扫描/改名/删除/刮削提交串行执行，网络请求在锁外完成。
+  Future<T> _serializedBySource<T>(
+    String sourceId,
+    Future<T> Function() action,
+  ) async {
+    final previous = _sourceCommitLocks[sourceId] ?? Future<void>.value();
+    final gate = Completer<void>();
+    _sourceCommitLocks[sourceId] = gate.future;
+    try {
+      await previous;
+      return await action();
+    } finally {
+      gate.complete();
+      if (identical(_sourceCommitLocks[sourceId], gate.future)) {
+        _sourceCommitLocks.remove(sourceId);
+      }
+    }
+  }
+
+  ScannedVideo? _currentVideo(String sourceId, String path) {
+    for (final video in _videosBySource[sourceId] ?? const <ScannedVideo>[]) {
+      if (video.path == path) return video;
+    }
+    return null;
+  }
+
+  /// 为即将执行的刮削任务捕获条目版本信息（测试可直接调用）。
+  ScrapeWriteSnapshot snapshotOf(ScannedVideo video) {
+    final current = _currentVideo(video.sourceId, video.path) ?? video;
+    return ScrapeWriteSnapshot(
+      sourceId: video.sourceId,
+      path: video.path,
+      fingerprint: VideoFingerprint.of(current),
+      revision: _revisionOf(video.sourceId, video.path),
+    );
+  }
+
+  static bool _sameVideoContent(ScannedVideo a, ScannedVideo b) =>
+      a.title == b.title &&
+      a.kind == b.kind &&
+      a.episodeCount == b.episodeCount &&
+      a.sizeBytes == b.sizeBytes &&
+      a.modified == b.modified &&
+      a.posterPath == b.posterPath &&
+      a.summary == b.summary &&
+      a.rating == b.rating &&
+      a.backdropPath == b.backdropPath &&
+      a.genres.join('\u0000') == b.genres.join('\u0000') &&
+      a.cast.length == b.cast.length &&
+      a.releaseDate == b.releaseDate &&
+      a.runtimeSec == b.runtimeSec &&
+      a.stillPath == b.stillPath &&
+      a.episodeTitle == b.episodeTitle &&
+      a.tmdbId == b.tmdbId &&
+      a.tmdbTitle == b.tmdbTitle &&
+      a.metadataOrigin == b.metadataOrigin;
+
+  /// 条件提交一批刮削结果：过滤掉已删除、文件已替换或已被手动重匹配的条目，
+  /// 只把仍有效的变更写入数据库，提交成功后更新内存并通知内容变化。
+  Future<int> _commitScrapeUpdates(
+    String sourceId,
+    Map<String, ScannedVideo Function(ScannedVideo)> updates,
+    Map<String, ScrapeWriteSnapshot> snapshots,
+  ) async {
+    if (updates.isEmpty) return 0;
+    return _serializedBySource(sourceId, () async {
+      final list = _videosBySource[sourceId];
+      if (list == null) return 0;
+      final pending = <ScannedVideo>[];
+      final expected = <String, VideoFingerprint>{};
+      for (final entry in updates.entries) {
+        final snapshot = snapshots[entry.key];
+        if (snapshot == null || snapshot.sourceId != sourceId) continue;
+        final index = list.indexWhere((video) => video.path == entry.key);
+        if (index < 0) continue;
+        final current = list[index];
+        if (_revisionOf(sourceId, entry.key) != snapshot.revision) continue;
+        if (!snapshot.fingerprint.matches(current)) continue;
+        final next = entry.value(current);
+        if (_sameVideoContent(current, next)) continue;
+        pending.add(next);
+        expected[entry.key] = snapshot.fingerprint;
+      }
+      if (pending.isEmpty) return 0;
+      final commitWatch = Stopwatch()..start();
+      final written = await _db.updateScrapeVideos(
+        sourceId,
+        pending,
+        expected,
+      );
+      commitWatch.stop();
+      _scrapeLog(
+        'DB 刮削提交 source=$sourceId rows=$written attempted=${pending.length} '
+        'elapsedMs=${(commitWatch.elapsedMicroseconds / 1000).toStringAsFixed(1)}',
+      );
+      if (written == 0) return 0;
+      for (final next in pending) {
+        final index = list.indexWhere((video) => video.path == next.path);
+        if (index >= 0) list[index] = next;
+      }
+      _notifyContentChanged(sourceId);
+      return written;
+    });
+  }
+
+  /// 测试入口：模拟旧刮削任务在网络返回后提交结果。
+  @visibleForTesting
+  Future<int> commitScrapeUpdatesForTest(
+    String sourceId,
+    Map<String, ScannedVideo Function(ScannedVideo)> updates,
+    Map<String, ScrapeWriteSnapshot> snapshots,
+  ) => _commitScrapeUpdates(sourceId, updates, snapshots);
+
+  /// 缓存版 aggregate()：按媒体源缓存，内容变化时失效。
   List<ScannedVideo> _aggregated(String sourceId) {
     final cached = _aggregateCache[sourceId];
     if (cached != null) return cached;
@@ -118,7 +551,7 @@ class MediaLibrary extends ChangeNotifier {
     if (index < 0 || _sources[index].enabled == enabled) return;
     _sources[index] = _sources[index].copyWith(enabled: enabled);
     await _persistSources();
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   // ---------------------------------------------------------------------------
@@ -415,20 +848,69 @@ class MediaLibrary extends ChangeNotifier {
     return count;
   }
 
-  /// 同步所有媒体源（扫描完成后会自动触发刮削）。
-  Future<int> syncAll() async {
-    final targets = List<MediaSource>.of(_sources);
-    var done = 0;
-    for (final source in targets) {
-      try {
-        await scan(source.id);
-        if (scanStatus != ScanStatus.failed) done++;
-      } catch (_) {
-        // 单个源失败不影响其他源
-      }
+  Future<SyncRoundResult>? _activeSyncRound;
+
+  /// 同步所有媒体源并返回逐源结果。同一时刻只有一轮同步：并发调用会复用
+  /// 进行中的轮次，不重复扫描、不重复计数。
+  Future<SyncRoundResult> syncAllWithReport() {
+    final active = _activeSyncRound;
+    if (active != null) return active;
+    if (_scanInFlight) {
+      // 单源扫描正在执行：明确返回忙碌结果，不跳过也不计入成功数。
+      final targets = List<MediaSource>.of(_sources);
+      return Future.value(
+        SyncRoundResult(
+          results: [
+            for (final source in targets)
+              SyncSourceResult(
+                sourceId: source.id,
+                sourceName: source.name,
+                status: ScanOutcomeStatus.busy,
+                error: '已有扫描任务正在执行，请稍候重试',
+              ),
+          ],
+        ),
+      );
     }
-    return done;
+    final future = _runSyncRound();
+    _activeSyncRound = future;
+    return future.whenComplete(() {
+      if (identical(_activeSyncRound, future)) _activeSyncRound = null;
+    });
   }
+
+  Future<SyncRoundResult> _runSyncRound() async {
+    final targets = List<MediaSource>.of(_sources);
+    final results = <SyncSourceResult>[];
+    final scannedSources = <String>{};
+    _scanInFlight = true;
+    try {
+      for (final source in targets) {
+        if (sourceById(source.id) == null) continue;
+        final outcome = await _scanSourceInternal(source.id);
+        results.add(
+          SyncSourceResult(
+            sourceId: source.id,
+            sourceName: source.name,
+            status: outcome.status,
+            outcome: outcome,
+            error: outcome.error,
+          ),
+        );
+        if (outcome.ok) scannedSources.add(source.id);
+      }
+    } finally {
+      _scanInFlight = false;
+    }
+    // 整轮同步结束后统一调度一次自动刮削；正在刮削时合并到待处理队列。
+    if (scannedSources.isNotEmpty) {
+      _queueScrapeForSources(scannedSources);
+    }
+    return SyncRoundResult(results: results);
+  }
+
+  /// 同步所有媒体源（扫描完成后会自动触发刮削）。
+  Future<int> syncAll() async => (await syncAllWithReport()).syncedCount;
 
   /// 未刮削的聚合条目（不进前端，等设置页手动处理）。
   List<ScannedVideo> unscrapedItems() {
@@ -445,14 +927,6 @@ class MediaLibrary extends ChangeNotifier {
     }
     return result;
   }
-
-  /// 已有 TMDB ID 但被判为脏数据的任务（如语言标签当片名导致的错配）。
-  ///
-  /// 这类条目有海报，`unscrapedItems` 不会返回它们；单独判断一次，
-  /// 让启动扫描后也能自动纠正，不必等用户手动点「重新刮削」。
-  bool _hasDirtyScrapeJobs() => _scrapeJobsOf(
-    _videosBySource,
-  ).any((job) => job.representative.tmdbId != null && !_scrapeJobComplete(job));
 
   /// 某聚合条目对应的单集文件列表（电影返回自身）。
   ///
@@ -764,72 +1238,192 @@ class MediaLibrary extends ChangeNotifier {
   bool get hasAnyContent =>
       _videosBySource.values.any((videos) => videos.isNotEmpty);
 
-  /// 启动时恢复配置与凭据。
+  /// 启动时恢复配置与凭据。失败时抛出异常，由启动流程展示可重试的错误页。
   Future<void> load() async {
+    StartupTrace.instance.mark('library_load_start');
     await _db.open();
     await _loadScrapeSettings();
     await _loadScanSettings();
     await _loadHiddenItems();
+    StartupTrace.instance.mark('migration_start');
     await _migrateLegacyStorage();
+    StartupTrace.instance.mark('migration_end');
     final sources = await _db.loadSources();
-    if (sources.isEmpty) return;
-    try {
-      _sources
-        ..clear()
-        ..addAll(sources);
-      for (final source in _sources) {
-        if (!source.isLocal) {
-          final password = await _store.readPassword(source.id);
-          if (password != null) _passwords[source.id] = password;
-        }
+    _sources
+      ..clear()
+      ..addAll(sources);
+    _sourceErrors.clear();
+    _scanOutcomes.clear();
+    _passwords.clear();
+    for (final source in _sources) {
+      if (source.isLocal) continue;
+      try {
+        final password = await _store.readPassword(source.id);
+        if (password != null) _passwords[source.id] = password;
+      } catch (error) {
+        debugPrint('读取媒体源密码失败（${source.name}）：$error');
       }
-      _videosBySource.addAll(await _db.loadVideos());
-      notifyListeners();
+    }
+    StartupTrace.instance.mark('videos_decode_start');
+    _videosBySource
+      ..clear()
+      ..addAll(await _db.loadVideos());
+    StartupTrace.instance.mark('videos_decode_end');
+    for (final source in _sources) {
+      final raw = await _db.loadMeta('scan_outcome.${source.id}');
+      if (raw == null || raw.isEmpty) continue;
+      try {
+        final outcome = ScanOutcome.fromJson(jsonDecode(raw));
+        if (outcome != null) _scanOutcomes[source.id] = outcome;
+      } catch (_) {
+        // 扫描摘要损坏不影响媒体库加载。
+      }
+    }
+    notifyListeners();
+    if (sources.isNotEmpty) {
       await _migrateKinds();
       await _migrateLegacyHiddenPaths();
-    } catch (_) {
-      // 配置损坏时宁可重新添加，也不让应用崩溃。
     }
+    StartupTrace.instance.mark('library_load_end');
+  }
+
+  /// 重试旧版迁移（清理失败、读取异常后由设置页手动触发）。
+  Future<void> retryLegacyMigration() async {
+    await _migrateLegacyStorage();
+    // 迁入成功后重新载入内存中的源与视频，界面立即可用。
+    await load();
   }
 
   /// 一次性把旧版安全存储的媒体源、扫描缓存迁移到 SQLite。
+  ///
+  /// 以源 ID 逐个核验并在同一事务里写入迁移标记：SQLite 已有记录优先，
+  /// 旧数据只补缺失路径（保留升级后新增的手动匹配）。只有全部源核验通过
+  /// 才清理旧副本；清理失败可在下次启动或手动重试时单独重试。
   Future<void> _migrateLegacyStorage() async {
     if (await _db.hasCompletedLegacyMigration()) return;
+    if (_legacyMigrationBusy) return;
+    _legacyMigrationBusy = true;
+    final warnings = <String>[];
     try {
-      final raw = await _store.readSources();
-      final existing = await _db.loadSources();
-      var allSaved = true;
-      if (existing.isEmpty && raw != null && raw.isNotEmpty) {
-        final sources = (jsonDecode(raw) as List<Object?>)
-            .map((item) => MediaSource.fromJson(item! as Map<String, Object?>))
-            .toList();
-        await _db.saveSources(sources);
-        for (final source in sources) {
-          final videosRaw = await _store.read('framelet.videos.${source.id}');
-          if (videosRaw == null || videosRaw.isEmpty) continue;
+      final migrated = await _db.loadMigratedLegacySourceIds();
+      String? rawSources;
+      try {
+        rawSources = await _store.readSources();
+      } catch (error) {
+        legacyMigrationWarning = '读取旧版媒体源配置失败，下次启动或手动重试时继续：$error';
+        return;
+      }
+      if (rawSources == null || rawSources.trim().isEmpty) {
+        // 确实不存在旧版数据：直接标记完成。
+        await _db.markLegacyMigrationCompleted();
+        legacyMigrationWarning = null;
+        return;
+      }
+      final legacySources = <MediaSource>[];
+      try {
+        final decoded = jsonDecode(rawSources);
+        if (decoded is! List) {
+          throw const FormatException('旧版媒体源不是数组');
+        }
+        final seenIds = <String>{};
+        for (final item in decoded) {
+          if (item is! Map) {
+            throw const FormatException('旧版媒体源条目格式错误');
+          }
+          final map = item.cast<String, Object?>();
+          final id = map['id'];
+          if (id is! String || id.trim().isEmpty) {
+            throw const FormatException('旧版媒体源缺少 id');
+          }
+          final source = MediaSource.fromJson(map);
+          if (seenIds.add(source.id)) legacySources.add(source);
+        }
+      } catch (error) {
+        legacyMigrationWarning =
+            '旧版媒体源配置已损坏，已跳过导入并保留旧数据，其他媒体源仍可正常使用：$error';
+        return;
+      }
+
+      var allVerified = true;
+      for (final source in legacySources) {
+        if (migrated.contains(source.id)) continue;
+        String? videosRaw;
+        try {
+          videosRaw = await _store.read('framelet.videos.${source.id}');
+        } catch (error) {
+          warnings.add('读取「${source.name}」旧版缓存失败，下次启动将重试：$error');
+          allVerified = false;
+          continue;
+        }
+        var legacyVideos = const <ScannedVideo>[];
+        if (videosRaw != null && videosRaw.trim().isNotEmpty) {
           try {
-            final videos = (jsonDecode(videosRaw) as List<Object?>)
-                .map(
-                  (item) =>
-                      ScannedVideo.fromJson(item! as Map<String, Object?>),
-                )
-                .toList();
-            await _db.saveVideos(source.id, videos);
-          } catch (_) {
-            // 单源缓存损坏时跳过，保留可恢复的源配置。
-            allSaved = false;
+            final decoded = jsonDecode(videosRaw);
+            if (decoded is! List) {
+              throw const FormatException('旧版视频缓存不是数组');
+            }
+            final parsed = <ScannedVideo>[];
+            for (final item in decoded) {
+              if (item is! Map) {
+                throw const FormatException('旧版视频条目格式错误');
+              }
+              final video = ScannedVideo.fromJson(
+                item.cast<String, Object?>(),
+              );
+              if (video.sourceId != source.id) {
+                throw FormatException(
+                  '视频 ${video.path} 的媒体源 ${video.sourceId} 与 ${source.id} 不一致',
+                );
+              }
+              parsed.add(video);
+            }
+            legacyVideos = parsed;
+          } catch (error) {
+            warnings.add(
+              '旧版「${source.name}」的扫描缓存已损坏，已保留原文未删除：$error',
+            );
+            allVerified = false;
+            continue;
           }
         }
+        try {
+          await _db.importLegacySource(source, legacyVideos);
+        } catch (error) {
+          warnings.add('旧版「${source.name}」写入数据库失败，下次启动将重试：$error');
+          allVerified = false;
+        }
       }
-      if (!allSaved) return;
+      if (!allVerified) {
+        legacyMigrationWarning = warnings.join('；');
+        return;
+      }
+
+      // 全部源已核验：只清理已确认迁入的旧键。
+      var cleanupFailed = false;
+      for (final source in legacySources) {
+        try {
+          await _store.delete('framelet.videos.${source.id}');
+        } catch (error) {
+          cleanupFailed = true;
+          warnings.add('清理「${source.name}」旧版缓存失败，下次启动将重试：$error');
+        }
+      }
+      if (!cleanupFailed) {
+        try {
+          await _store.delete('framelet.sources');
+        } catch (error) {
+          cleanupFailed = true;
+          warnings.add('清理旧版媒体源配置失败，下次启动将重试：$error');
+        }
+      }
+      if (cleanupFailed) {
+        legacyMigrationWarning = warnings.join('；');
+        return;
+      }
       await _db.markLegacyMigrationCompleted();
-      // 仅在成功落库后清理旧副本；密码与其它敏感设置仍留在安全存储。
-      for (final source in await _db.loadSources()) {
-        await _store.delete('framelet.videos.${source.id}');
-      }
-      await _store.delete('framelet.sources');
-    } catch (_) {
-      // 迁移失败不阻塞启动，下次启动继续尝试。
+      legacyMigrationWarning = null;
+    } finally {
+      _legacyMigrationBusy = false;
     }
   }
 
@@ -838,7 +1432,8 @@ class MediaLibrary extends ChangeNotifier {
     var anyChanged = false;
     for (final entry in _videosBySource.entries) {
       final videos = entry.value;
-      var changed = false;
+      final nextList = List<ScannedVideo>.of(videos);
+      final upserts = <ScannedVideo>[];
       for (var i = 0; i < videos.length; i++) {
         final video = videos[i];
         var kind = video.kind;
@@ -848,16 +1443,23 @@ class MediaLibrary extends ChangeNotifier {
         }
         kind = kindForGenres(kind, video.genres);
         if (kind != video.kind) {
-          videos[i] = video.copyWith(kind: kind);
-          changed = true;
+          final next = video.copyWith(kind: kind);
+          nextList[i] = next;
+          upserts.add(next);
         }
       }
-      if (changed) {
+      if (upserts.isNotEmpty) {
         anyChanged = true;
-        await _persistVideos(entry.key);
+        await _db.commitScan(
+          ScanDelta(sourceId: entry.key, upserts: upserts),
+        );
+        _videosBySource[entry.key] = nextList;
+        for (final video in upserts) {
+          _bumpVideoRevision(entry.key, video.path);
+        }
       }
     }
-    if (anyChanged) notifyListeners();
+    if (anyChanged) _notifyContentChanged();
   }
 
   /// 读取刮削设置并注入到刮削服务。
@@ -873,6 +1475,42 @@ class MediaLibrary extends ChangeNotifier {
   Timer? _autoScanTimer;
   bool _autoScanInFlight = false;
   bool _scanInFlight = false;
+  final Set<String> _pendingScrapeSources = {};
+
+  /// 测试用：正在等待自动刮削的媒体源队列。
+  Set<String> get pendingScrapeSources => Set.unmodifiable(_pendingScrapeSources);
+
+  /// 自动刮削队列：忙时合并待处理源，任务结束后再处理合并结果。
+  void _queueScrapeForSources(Set<String> sourceIds) {
+    if (!autoScrapeAfterScan || sourceIds.isEmpty) return;
+    final enabled = sourceIds.where(sourceEnabled).toSet();
+    if (enabled.isEmpty) return;
+    _pendingScrapeSources.addAll(enabled);
+    if (scraping) return;
+    final pending = Set<String>.of(_pendingScrapeSources);
+    _pendingScrapeSources.clear();
+    final hasWork =
+        pending.any(_sourceHasUnscrapedWork) ||
+        _hasDirtyScrapeJobsInSources(pending);
+    if (hasWork) {
+      unawaited(scrapeAll(sourceIds: pending));
+    }
+  }
+
+  bool _sourceHasUnscrapedWork(String sourceId) {
+    if (!sourceEnabled(sourceId)) return false;
+    for (final video in _aggregated(sourceId)) {
+      if (video.posterPath != null) continue;
+      if (_isHidden(video)) continue;
+      return true;
+    }
+    return false;
+  }
+
+  bool _hasDirtyScrapeJobsInSources(Set<String> sourceIds) => _scrapeJobsOf(
+    _videosBySource,
+    sourceIds: sourceIds,
+  ).any((job) => job.representative.tmdbId != null && !_scrapeJobComplete(job));
 
   static const autoScanOptions = <int>[0, 15, 30, 60, 180, 360, 720];
 
@@ -920,23 +1558,27 @@ class MediaLibrary extends ChangeNotifier {
       '${interval?.inMinutes ?? 0}',
     );
     startAutoScan();
-    notifyListeners();
+    _notifyStateOnly();
   }
 
-  /// 定时触发的增量扫描：已在扫描或刮削时跳过，避免任务叠加。
+  /// 定时触发的增量扫描：与手动同步复用同一轮进行中的任务，避免叠加。
   Future<void> _runScheduledScan() async {
     if (_autoScanInFlight) return;
-    if (_scanInFlight || scanStatus == ScanStatus.scanning || scraping) return;
+    if (_activeSyncRound == null && _scanInFlight) return;
     if (_sources.isEmpty) return;
     _autoScanInFlight = true;
     lastAutoScanAt = DateTime.now();
-    notifyListeners();
+    _notifyStateOnly();
     try {
-      await syncAll();
+      await syncAllWithReport();
     } finally {
       _autoScanInFlight = false;
     }
   }
+
+  /// 测试入口：模拟定时扫描与手动同步同时触发。
+  @visibleForTesting
+  Future<void> runScheduledScanForTest() => _runScheduledScan();
 
   Future<void> _loadScrapeSettings() async {
     // 内置 Key 不依赖安全存储：先把默认值放好。macOS 未配置
@@ -993,7 +1635,7 @@ class MediaLibrary extends ChangeNotifier {
   Future<void> setAutoScrapeAfterScan(bool value) async {
     autoScrapeAfterScan = value;
     await _store.write('framelet.scrape.auto', value ? '1' : '0');
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   Future<void> saveScrapeSettings({String? proxy, String? tmdbKey}) async {
@@ -1024,7 +1666,7 @@ class MediaLibrary extends ChangeNotifier {
     UpdateService.proxyAddress = scrapeProxy;
     DanmakuService.proxyAddress = ScraperService.proxyAddress;
     SkipMarksService.proxyAddress = ScraperService.proxyAddress;
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   /// 读取弹幕服务地址。空值或旧版 DanDanPlay 配置都回退到内置服务。
@@ -1076,7 +1718,7 @@ class MediaLibrary extends ChangeNotifier {
     DanmakuService.proxyAddress = ScraperService.proxyAddress;
     DanmakuService.clearCache();
     SkipMarksService.proxyAddress = ScraperService.proxyAddress;
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   Future<void> setDanmakuDandanplayEnabled(bool value) async {
@@ -1087,7 +1729,7 @@ class MediaLibrary extends ChangeNotifier {
     );
     DanmakuService.dandanplayEnabled = value;
     DanmakuService.clearCache();
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   Future<void> setDanmakuCustomEnabled(bool value) async {
@@ -1095,7 +1737,7 @@ class MediaLibrary extends ChangeNotifier {
     await _store.write('framelet.danmaku.custom.enabled', value ? '1' : '0');
     DanmakuService.customEnabled = value;
     DanmakuService.clearCache();
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   Future<void> setDanmakuBilibiliEnabled(bool value) async {
@@ -1106,16 +1748,18 @@ class MediaLibrary extends ChangeNotifier {
     );
     DanmakuService.bilibiliEnabled = value;
     DanmakuService.clearCache();
-    notifyListeners();
+    _notifyStateOnly();
   }
 
   /// 清除所有已下载的刮削图片，并清空数据库里的图片路径。
   /// TMDB 匹配结果、简介、评分等元数据保留，下次刮削会重新下载图片。
   Future<({int files, int bytes})> clearImageCache() async {
     final stats = ScraperService.clearImageCache();
+    var anyChanged = false;
     for (final entry in _videosBySource.entries) {
       final videos = entry.value;
-      var changed = false;
+      final upserts = <ScannedVideo>[];
+      final nextList = List<ScannedVideo>.of(videos);
       for (var i = 0; i < videos.length; i++) {
         final video = videos[i];
         if (video.posterPath == null &&
@@ -1123,26 +1767,23 @@ class MediaLibrary extends ChangeNotifier {
             video.stillPath == null) {
           continue;
         }
-        videos[i] = video.withoutImages();
-        changed = true;
+        final next = video.withoutImages();
+        nextList[i] = next;
+        upserts.add(next);
       }
-      if (changed) await _persistVideos(entry.key);
+      if (upserts.isEmpty) continue;
+      await _db.commitScan(
+        ScanDelta(sourceId: entry.key, upserts: upserts),
+      );
+      _videosBySource[entry.key] = nextList;
+      anyChanged = true;
     }
-    notifyListeners();
+    if (anyChanged) _notifyContentChanged();
     return stats;
   }
 
   Future<void> _persistSources() async {
     await _db.saveSources(_sources);
-  }
-
-  Future<void> _persistVideos(String sourceId) async {
-    final videos = _videosBySource[sourceId];
-    if (videos == null || videos.isEmpty) {
-      await _db.saveVideos(sourceId, const []);
-      return;
-    }
-    await _db.saveVideos(sourceId, videos);
   }
 
   /// 新增或更新媒体源。password 为空表示沿用已保存的密码。
@@ -1153,6 +1794,8 @@ class MediaLibrary extends ChangeNotifier {
     } else {
       _sources.add(source);
     }
+    // 修改目录、地址、账号或密码都会让进行中的旧扫描任务失效。
+    _bumpSourceGeneration(source.id);
     JellyfinService.clearSession(source.id);
     if (password != null && password.isNotEmpty) {
       _passwords[source.id] = password;
@@ -1163,19 +1806,22 @@ class MediaLibrary extends ChangeNotifier {
       await _store.deletePassword(source.id);
     }
     await _persistSources();
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   Future<void> deleteSource(String id) async {
+    _bumpSourceGeneration(id);
     JellyfinService.clearSession(id);
     _sources.removeWhere((source) => source.id == id);
     _videosBySource.remove(id);
     _sourceErrors.remove(id);
+    _scanOutcomes.remove(id);
     _passwords.remove(id);
+    _pendingScrapeSources.remove(id);
     _resetScrapeProgress();
     await _store.deletePassword(id);
     await _db.deleteSourceData(id);
-    notifyListeners();
+    _notifyContentChanged();
   }
 
   /// 同步或删除媒体源后清掉上一轮刮削统计，避免「未匹配 N」残留。
@@ -1185,7 +1831,18 @@ class MediaLibrary extends ChangeNotifier {
     scrapeMatched = 0;
     scrapeTotal = 0;
     scrapeProgress = '';
+    _publishScrapeProgress();
   }
+
+  int _sourceGenerationOf(String sourceId) => _sourceGenerations[sourceId] ?? 0;
+
+  void _bumpSourceGeneration(String sourceId) {
+    _sourceGenerations[sourceId] = _sourceGenerationOf(sourceId) + 1;
+  }
+
+  static String _sourceConfigSignature(MediaSource source) =>
+      '${source.kind.name}|${source.address}|${source.username}|'
+      '${source.directory}';
 
   /// 连接测试。返回 null 表示成功，否则为可读错误信息。
   Future<String?> testConnection(MediaSource source, String password) async {
@@ -1219,32 +1876,51 @@ class MediaLibrary extends ChangeNotifier {
     required String oldPath,
     required String newPath,
     required bool isDir,
-  }) async {
-    final videos = _videosBySource[sourceId];
-    if (videos == null) return 0;
-    final oldClean = _cleanRemotePath(oldPath);
-    final newClean = _cleanRemotePath(newPath);
-    var changed = 0;
-    for (var i = 0; i < videos.length; i++) {
-      final current = _cleanRemotePath(videos[i].path);
-      String? next;
-      if (isDir) {
-        if (current == oldClean) {
+  }) {
+    return _serializedBySource<int>(sourceId, () async {
+      final videos = _videosBySource[sourceId];
+      if (videos == null) return 0;
+      final oldClean = _cleanRemotePath(oldPath);
+      final newClean = _cleanRemotePath(newPath);
+      final nextVideos = <ScannedVideo>[];
+      final upserts = <ScannedVideo>[];
+      final deletePaths = <String>[];
+      for (final video in videos) {
+        final current = _cleanRemotePath(video.path);
+        String? next;
+        if (isDir) {
+          if (current == oldClean) {
+            next = newClean;
+          } else if (current.startsWith('$oldClean/')) {
+            next = '$newClean${current.substring(oldClean.length)}';
+          }
+        } else if (current == oldClean) {
           next = newClean;
-        } else if (current.startsWith('$oldClean/')) {
-          next = '$newClean${current.substring(oldClean.length)}';
         }
-      } else if (current == oldClean) {
-        next = newClean;
+        if (next == null || next == video.path) {
+          nextVideos.add(video);
+          continue;
+        }
+        final renamed = video.copyWith(path: next);
+        nextVideos.add(renamed);
+        upserts.add(renamed);
+        deletePaths.add(video.path);
       }
-      if (next == null || next == videos[i].path) continue;
-      videos[i] = videos[i].copyWith(path: next);
-      changed++;
-    }
-    if (changed == 0) return 0;
-    await _persistVideos(sourceId);
-    notifyListeners();
-    return changed;
+      if (upserts.isEmpty) return 0;
+      await _db.commitScan(
+        ScanDelta(
+          sourceId: sourceId,
+          upserts: upserts,
+          deletePaths: deletePaths,
+        ),
+      );
+      _videosBySource[sourceId] = nextVideos;
+      for (final video in upserts) {
+        _bumpVideoRevision(sourceId, video.path);
+      }
+      _notifyContentChanged(sourceId);
+      return upserts.length;
+    });
   }
 
   /// WebDAV 上删除文件/文件夹后，同步移除本地媒体库里的条目。
@@ -1252,22 +1928,35 @@ class MediaLibrary extends ChangeNotifier {
     required String sourceId,
     required String path,
     required bool isDir,
-  }) async {
-    final videos = _videosBySource[sourceId];
-    if (videos == null) return 0;
-    final clean = _cleanRemotePath(path);
-    final before = videos.length;
-    videos.removeWhere((video) {
-      final current = _cleanRemotePath(video.path);
-      return isDir
-          ? current == clean || current.startsWith('$clean/')
-          : current == clean;
+  }) {
+    return _serializedBySource<int>(sourceId, () async {
+      final videos = _videosBySource[sourceId];
+      if (videos == null) return 0;
+      final clean = _cleanRemotePath(path);
+      final remaining = <ScannedVideo>[];
+      final deleted = <String>[];
+      for (final video in videos) {
+        final current = _cleanRemotePath(video.path);
+        final matched = isDir
+            ? current == clean || current.startsWith('$clean/')
+            : current == clean;
+        if (matched) {
+          deleted.add(video.path);
+        } else {
+          remaining.add(video);
+        }
+      }
+      if (deleted.isEmpty) return 0;
+      await _db.commitScan(
+        ScanDelta(sourceId: sourceId, deletePaths: deleted),
+      );
+      _videosBySource[sourceId] = remaining;
+      for (final path in deleted) {
+        _bumpVideoRevision(sourceId, path);
+      }
+      _notifyContentChanged(sourceId);
+      return deleted.length;
     });
-    final removed = before - videos.length;
-    if (removed == 0) return 0;
-    await _persistVideos(sourceId);
-    notifyListeners();
-    return removed;
   }
 
   static String _cleanRemotePath(String path) {
@@ -1284,156 +1973,481 @@ class MediaLibrary extends ChangeNotifier {
   /// 避免两轮扫描同时改写媒体库。
   Future<void> scan(String sourceId) async {
     if (_scanInFlight) return;
+    if (_activeSyncRound != null) return;
     _scanInFlight = true;
     try {
-      await _scanSource(sourceId);
+      final outcome = await _scanSourceInternal(sourceId);
+      if (outcome.ok) _queueScrapeForSources({sourceId});
     } finally {
       _scanInFlight = false;
     }
   }
 
-  Future<void> _scanSource(String sourceId) async {
+  bool _isScanStillCurrent(
+    String sourceId,
+    int generation,
+    String configSignature,
+    String? password,
+  ) {
+    final current = sourceById(sourceId);
+    if (current == null) return false;
+    if (_sourceGenerationOf(sourceId) != generation) return false;
+    if (_sourceConfigSignature(current) != configSignature) return false;
+    if ((_passwords[sourceId]) != password) return false;
+    return true;
+  }
+
+  static String _formatElapsed(Duration elapsed) => elapsed.inMilliseconds < 1000
+      ? '${elapsed.inMilliseconds} 毫秒'
+      : '${(elapsed.inMilliseconds / 1000).toStringAsFixed(1)} 秒';
+
+  Future<ScanOutcome> _scanSourceInternal(String sourceId) async {
     final source = sourceById(sourceId);
+    if (source == null) {
+      return ScanOutcome(
+        sourceId: sourceId,
+        sourceName: sourceId,
+        status: ScanOutcomeStatus.failed,
+        error: '媒体源不存在',
+        message: '媒体源不存在',
+      );
+    }
     final password = _passwords[sourceId];
-    if (source == null) return;
-    if (source.requiresPassword && password == null) {
-      _sourceErrors[sourceId] = '未保存密码，请编辑媒体源后重新输入';
+    ScanOutcome fail(String error, {Duration? elapsed}) {
+      final outcome = ScanOutcome(
+        sourceId: sourceId,
+        sourceName: source.name,
+        status: ScanOutcomeStatus.failed,
+        error: error,
+        message: error,
+        elapsedMs: elapsed?.inMilliseconds ?? 0,
+      );
+      _sourceErrors[sourceId] = error;
+      _scanOutcomes[sourceId] = outcome;
       scanStatus = ScanStatus.failed;
-      notifyListeners();
-      return;
+      _setScanProgress('');
+      return outcome;
+    }
+
+    if (source.requiresPassword && password == null) {
+      final outcome = fail('未保存密码，请编辑媒体源后重新输入');
+      _notifyStateOnly();
+      return outcome;
     }
     if (source.isSmb) {
       try {
         await SmbService.ensureAccessible(source, password ?? '');
       } catch (error) {
-        _sourceErrors[sourceId] = describeError(error);
-        scanStatus = ScanStatus.failed;
-        scanProgress = '';
-        notifyListeners();
-        return;
+        final outcome = fail(describeError(error));
+        _notifyStateOnly();
+        return outcome;
       }
     }
 
+    final generation = _sourceGenerationOf(sourceId);
+    final configSignature = _sourceConfigSignature(source);
     scanStatus = ScanStatus.scanning;
-    scanProgress = '正在连接 ${source.name}…';
+    _setScanProgress('正在连接 ${source.name}…');
     _sourceErrors.remove(sourceId);
-    notifyListeners();
+    _notifyStateOnly();
+    final startedAt = DateTime.now();
 
     try {
-      final startedAt = DateTime.now();
       void progress(String message) {
-        scanProgress = message;
-        notifyListeners();
+        if (!_isScanStillCurrent(
+          sourceId,
+          generation,
+          configSignature,
+          password,
+        )) {
+          return;
+        }
+        _setScanProgress(message);
       }
 
-      final result = source.isFileSystem
-          ? await LocalMediaService.scan(source, onProgress: progress)
-          : source.isJellyfin
-          ? await JellyfinService.scan(
-              source,
-              password ?? '',
-              onProgress: progress,
-            )
-          : await WebDavService.scan(source, password!, onProgress: progress);
-      final videos = _collapseDiscStructures(source, result.videos);
-      // 增量扫描：大小和修改时间都没变的文件直接复用上次的条目，
-      // 海报、简介、剧照、集数等刮削结果原封不动；只有新增/变化的文件
-      // 才需要重新计算和写库。
+      final result = await _scanRunner(source, password ?? '', progress);
+      if (!_isScanStillCurrent(sourceId, generation, configSignature, password)) {
+        final outcome = ScanOutcome(
+          sourceId: sourceId,
+          sourceName: source.name,
+          status: ScanOutcomeStatus.stale,
+          elapsedMs: DateTime.now().difference(startedAt).inMilliseconds,
+          message: '媒体源配置已更改，已放弃本次过期扫描结果',
+        );
+        scanStatus = ScanStatus.idle;
+        _scanOutcomes[sourceId] = outcome;
+        _setScanProgress(outcome.message);
+        _notifyStateOnly();
+        return outcome;
+      }
+
+      // 合并与提交按源串行，与重命名/删除/刮削提交协调；网络等待在锁外。
+      return await _serializedBySource<ScanOutcome>(sourceId, () async {
+      if (!_isScanStillCurrent(sourceId, generation, configSignature, password)) {
+        final stale = ScanOutcome(
+          sourceId: sourceId,
+          sourceName: source.name,
+          status: ScanOutcomeStatus.stale,
+          elapsedMs: DateTime.now().difference(startedAt).inMilliseconds,
+          message: '媒体源配置已更改，已放弃本次过期扫描结果',
+        );
+        _scanOutcomes[sourceId] = stale;
+        scanStatus = ScanStatus.idle;
+        _setScanProgress(stale.message);
+        _notifyStateOnly();
+        return stale;
+      }
       final previous = _videosBySource[sourceId] ?? const <ScannedVideo>[];
-      final previousByPath = {for (final video in previous) video.path: video};
-      var added = 0;
-      var updated = 0;
-      for (var i = 0; i < videos.length; i++) {
-        final fresh = videos[i];
-        final old = previousByPath[fresh.path];
-        if (old == null) {
-          added++;
-          continue;
+      final plan = _mergeScanned(
+        source: source,
+        result: result,
+        previous: previous,
+      );
+      final now = DateTime.now();
+      final elapsed = now.difference(startedAt);
+      final elapsedText = _formatElapsed(elapsed);
+      final lastSync = plan.complete
+          ? '${now.hour.toString().padLeft(2, '0')}:'
+                '${now.minute.toString().padLeft(2, '0')}'
+          : source.lastSync;
+      final updateSource = source.copyWith(
+        connected: true,
+        lastSync: lastSync,
+      );
+      final changeText = plan.hasChanges
+          ? '，新增 ${plan.added} / 更新 ${plan.updated} / 移除 ${plan.removed}'
+          : '，无文件变化';
+      final notes = <String>[];
+      if (plan.failedDirectories.isNotEmpty) {
+        notes.add('失败目录 ${plan.failedDirectories.length} 个');
+      }
+      if (plan.truncated) {
+        notes.add(plan.truncationReason ?? '已达文件数量上限');
+      }
+      if (!plan.complete && plan.preserved > 0) {
+        notes.add('保留 ${plan.preserved} 个条目');
+      }
+      final discovered = plan.videos.length - plan.preserved;
+      final message = plan.complete
+          ? '扫描完成，共发现 ${plan.videos.length} 个视频'
+                '$changeText，耗时 $elapsedText'
+                '${notes.isEmpty ? '' : '（${notes.join('，')}）'}'
+          : '部分完成，共确认 $discovered 个视频$changeText，耗时 $elapsedText'
+                '${notes.isEmpty ? '' : '（${notes.join('，')}）'}';
+      final status = plan.complete
+          ? ScanOutcomeStatus.completed
+          : ScanOutcomeStatus.partial;
+      final outcome = ScanOutcome(
+        sourceId: sourceId,
+        sourceName: source.name,
+        status: status,
+        added: plan.added,
+        updated: plan.updated,
+        removed: plan.removed,
+        preserved: plan.preserved,
+        failedDirectories: plan.failedDirectories,
+        truncated: plan.truncated,
+        elapsedMs: elapsed.inMilliseconds,
+        message: message,
+      );
+
+      // 提交前再次核对源仍然存在且配置未变，防止过期结果回写。
+      if (!_isScanStillCurrent(sourceId, generation, configSignature, password)) {
+        final stale = ScanOutcome(
+          sourceId: sourceId,
+          sourceName: source.name,
+          status: ScanOutcomeStatus.stale,
+          elapsedMs: elapsed.inMilliseconds,
+          message: '媒体源配置已更改，已放弃本次过期扫描结果',
+        );
+        _scanOutcomes[sourceId] = stale;
+        scanStatus = ScanStatus.idle;
+        _setScanProgress(stale.message);
+        _notifyStateOnly();
+        return stale;
+      }
+
+      try {
+        final commitWatch = Stopwatch()..start();
+        final stats = await _db.commitScan(
+          ScanDelta(
+            sourceId: sourceId,
+            upserts: plan.upserts,
+            deletePaths: plan.deletePaths,
+            sourceState: updateSource,
+            meta: {
+              'scan_outcome.$sourceId': jsonEncode(outcome.toJson()),
+            },
+          ),
+        );
+        commitWatch.stop();
+        _scrapeLog(
+          'DB 扫描提交 source=$sourceId '
+          'upserts=${stats.upserted} deletes=${stats.deleted} '
+          'elapsedMs=${(commitWatch.elapsedMicroseconds / 1000).toStringAsFixed(1)}',
+        );
+      } catch (error) {
+        final errorText = '写入媒体库失败，已保留上次成功数据：${describeError(error)}';
+        _sourceErrors[sourceId] = errorText;
+        final failedOutcome = ScanOutcome(
+          sourceId: sourceId,
+          sourceName: source.name,
+          status: ScanOutcomeStatus.failed,
+          added: 0,
+          updated: 0,
+          removed: 0,
+          preserved: previous.length,
+          failedDirectories: plan.failedDirectories,
+          truncated: plan.truncated,
+          elapsedMs: DateTime.now().difference(startedAt).inMilliseconds,
+          message: errorText,
+          error: errorText,
+        );
+        _scanOutcomes[sourceId] = failedOutcome;
+        scanStatus = ScanStatus.failed;
+        _setScanProgress('');
+        _notifyStateOnly();
+        return failedOutcome;
+      }
+
+      // 提交成功后才更新内存与界面。
+      _videosBySource[sourceId] = plan.videos;
+      final index = _sources.indexWhere((item) => item.id == sourceId);
+      if (index >= 0) _sources[index] = updateSource;
+      _scanOutcomes[sourceId] = outcome;
+      _sourceErrors.remove(sourceId);
+      scanStatus = status == ScanOutcomeStatus.completed
+          ? ScanStatus.done
+          : ScanStatus.partial;
+      _setScanProgress(message);
+      _resetScrapeProgress();
+      if (plan.hasChanges) {
+        _notifyContentChanged(sourceId);
+      } else {
+        _notifyStateOnly();
+      }
+      return outcome;
+      });
+    } catch (error) {
+      final errorText = describeError(error);
+      final outcome = fail(
+        errorText,
+        elapsed: DateTime.now().difference(startedAt),
+      );
+      _sourceErrors[sourceId] = errorText;
+      final index = _sources.indexWhere((item) => item.id == sourceId);
+      if (index >= 0) {
+        _sources[index] = _sources[index].copyWith(connected: false);
+      }
+      try {
+        await _persistSources();
+      } catch (_) {
+        // 同步状态落盘失败不覆盖原始扫描错误。
+      }
+      _notifyStateOnly();
+      return outcome;
+    }
+  }
+
+  /// 规范化、去重、折叠蓝光原盘后合并本轮扫描结果。
+  static ScanMergePlan _mergeScanned({
+    required MediaSource source,
+    required ScanResult result,
+    required List<ScannedVideo> previous,
+  }) {
+    final collapsed = _dedupeByPath(
+      _collapseDiscStructures(source, result.videos),
+    );
+    final previousByPath = {for (final video in previous) video.path: video};
+    final videos = <ScannedVideo>[];
+    final upserts = <ScannedVideo>[];
+    var added = 0;
+    var updated = 0;
+    for (final fresh in collapsed) {
+      final old = previousByPath[fresh.path];
+      if (old == null) {
+        added++;
+        videos.add(fresh);
+        upserts.add(fresh);
+        continue;
+      }
+      if (_sameEntry(old, fresh, compareMetadata: source.isJellyfin)) {
+        videos.add(old);
+        continue;
+      }
+      updated++;
+      final merged = _mergeVideo(old, fresh, source);
+      if (_sameVideoContent(old, merged)) {
+        // 例如远端元数据变化但该条目是手动匹配：保守保留旧记录，不写库。
+        updated--;
+        videos.add(old);
+        continue;
+      }
+      videos.add(merged);
+      upserts.add(merged);
+    }
+    final currentPaths = {for (final video in collapsed) video.path};
+    final deletePaths = <String>[];
+    var preserved = 0;
+    if (result.complete) {
+      for (final old in previous) {
+        if (!currentPaths.contains(old.path)) deletePaths.add(old.path);
+      }
+    } else {
+      // 扫描不完整：暂缓所有推断删除，保留未确认的旧条目及其元数据。
+      for (final old in previous) {
+        if (!currentPaths.contains(old.path)) {
+          videos.add(old);
+          preserved++;
         }
-        if (_sameEntry(old, fresh)) {
-          videos[i] = old;
-          continue;
-        }
-        updated++;
-        if (old.tmdbId == null && old.posterPath == null) continue;
-        videos[i] = fresh.copyWith(
-          kind: kindForGenres(fresh.kind, old.genres),
+      }
+    }
+    return ScanMergePlan(
+      videos: videos,
+      upserts: upserts,
+      deletePaths: deletePaths,
+      added: added,
+      updated: updated,
+      removed: deletePaths.length,
+      preserved: preserved,
+      complete: result.complete,
+      failedDirectories: List.of(result.failedDirectories),
+      truncated: result.truncated,
+      truncationReason: result.truncationReason,
+    );
+  }
+
+  /// 验证部分扫描/截断时的合并规则（回归测试与基准脚本共用）。
+  static ScanMergePlan mergeScannedForTest({
+    required MediaSource source,
+    required ScanResult result,
+    required List<ScannedVideo> previous,
+  }) => _mergeScanned(source: source, result: result, previous: previous);
+
+  static List<ScannedVideo> _dedupeByPath(List<ScannedVideo> videos) {
+    final seen = <String>{};
+    final result = <ScannedVideo>[];
+    for (final video in videos) {
+      if (seen.add(video.path)) result.add(video);
+    }
+    return result;
+  }
+
+  static ScannedVideo _mergeVideo(
+    ScannedVideo old,
+    ScannedVideo fresh,
+    MediaSource source,
+  ) {
+    if (source.isJellyfin) {
+      // 手动匹配优先；旧版未记录来源（null）的条目保守视为手动匹配保留。
+      final preserveOld =
+          old.metadataOrigin == ScannedVideo.metadataManual ||
+          (old.metadataOrigin == null &&
+              (old.tmdbId != null ||
+                  old.posterPath != null ||
+                  old.summary != null ||
+                  old.rating != null));
+      if (preserveOld) {
+        // 手动匹配（含旧版未标记来源的保守记录）完整保留旧元数据，
+        // 只接收文件层面的变化，远端刷新不能覆盖人工选择。
+        return ScannedVideo(
+          sourceId: old.sourceId,
+          path: fresh.path,
+          title: fresh.title,
+          kind: old.kind,
+          episodeCount: fresh.episodeCount,
+          sizeBytes: fresh.sizeBytes,
+          modified: fresh.modified,
           posterPath: old.posterPath,
-          backdropPath: old.backdropPath,
           summary: old.summary,
           rating: old.rating,
-          tmdbId: old.tmdbId,
-          tmdbTitle: old.tmdbTitle,
+          backdropPath: old.backdropPath,
           genres: old.genres,
           cast: old.cast,
           releaseDate: old.releaseDate,
           runtimeSec: old.runtimeSec,
           stillPath: old.stillPath,
           episodeTitle: old.episodeTitle,
+          tmdbId: old.tmdbId,
+          tmdbTitle: old.tmdbTitle,
+          metadataOrigin: old.metadataOrigin,
         );
       }
-      final currentPaths = {for (final video in videos) video.path};
-      var removed = 0;
-      for (final video in previous) {
-        if (!currentPaths.contains(video.path)) removed++;
-      }
-      final fileStructureUnchanged = added == 0 && updated == 0 && removed == 0;
-      _videosBySource[sourceId] = videos;
-      final now = DateTime.now();
-      final index = _sources.indexWhere((item) => item.id == sourceId);
-      if (index >= 0) {
-        _sources[index] = _sources[index].copyWith(
-          connected: true,
-          lastSync:
-              '${now.hour.toString().padLeft(2, '0')}:'
-              '${now.minute.toString().padLeft(2, '0')}',
-        );
-      }
-      scanStatus = ScanStatus.done;
-      final notes = <String>[if (result.truncated) '已达文件数量上限'];
-      final elapsed = DateTime.now().difference(startedAt);
-      final elapsedText = elapsed.inMilliseconds < 1000
-          ? '${elapsed.inMilliseconds} 毫秒'
-          : '${(elapsed.inMilliseconds / 1000).toStringAsFixed(1)} 秒';
-      final changeText = fileStructureUnchanged
-          ? '，无文件变化'
-          : '，新增 $added / 更新 $updated / 移除 $removed';
-      scanProgress =
-          '扫描完成，共发现 ${videos.length} 个视频'
-          '$changeText，耗时 $elapsedText'
-          '${notes.isEmpty ? '' : '（${notes.join('，')}）'}';
-      await _persistSources();
-      if (!fileStructureUnchanged) await _persistVideos(sourceId);
-      _resetScrapeProgress();
-      // 扫描完成后自动刮削：只补没刮过的条目（已有海报的自动跳过）
-      if (autoScrapeAfterScan &&
-          !scraping &&
-          (unscrapedItems().isNotEmpty || _hasDirtyScrapeJobs())) {
-        unawaited(scrapeAll());
-      }
-    } catch (error) {
-      _sourceErrors[sourceId] = describeError(error);
-      final index = _sources.indexWhere((item) => item.id == sourceId);
-      if (index >= 0) {
-        _sources[index] = _sources[index].copyWith(connected: false);
-      }
-      scanStatus = ScanStatus.failed;
-      scanProgress = '';
-      await _persistSources();
+      // 远端元数据刷新：服务器提供的新字段覆盖旧值；服务器缺失字段或本地
+      // 图片下载失败时保留旧值（自动刮削补缺的字段不会被清空）。
+      final hasFreshSummary = (fresh.summary ?? '').trim().isNotEmpty;
+      final hasFreshRating = (fresh.rating ?? '').trim().isNotEmpty;
+      return fresh.copyWith(
+        kind: kindForGenres(fresh.kind, fresh.genres),
+        posterPath: fresh.posterPath ?? old.posterPath,
+        backdropPath: fresh.backdropPath ?? old.backdropPath,
+        summary: hasFreshSummary ? fresh.summary : old.summary,
+        rating: hasFreshRating ? fresh.rating : old.rating,
+        genres: fresh.genres.isNotEmpty ? fresh.genres : old.genres,
+        cast: fresh.cast.isNotEmpty ? fresh.cast : old.cast,
+        releaseDate: fresh.releaseDate ?? old.releaseDate,
+        runtimeSec: fresh.runtimeSec ?? old.runtimeSec,
+        stillPath: fresh.stillPath ?? old.stillPath,
+        episodeTitle: (fresh.episodeTitle ?? '').trim().isNotEmpty
+            ? fresh.episodeTitle
+            : old.episodeTitle,
+        tmdbId: fresh.tmdbId ?? old.tmdbId,
+        tmdbTitle: (fresh.tmdbTitle ?? '').trim().isNotEmpty
+            ? fresh.tmdbTitle
+            : old.tmdbTitle,
+        metadataOrigin:
+            fresh.metadataOrigin ?? old.metadataOrigin ?? ScannedVideo.metadataRemote,
+      );
     }
-    notifyListeners();
+    // 本地 / WebDAV：文件变化时保留上次刮削结果与手动修正。
+    return fresh.copyWith(
+      kind: kindForGenres(fresh.kind, old.genres),
+      posterPath: old.posterPath,
+      backdropPath: old.backdropPath,
+      summary: old.summary,
+      rating: old.rating,
+      tmdbId: old.tmdbId,
+      tmdbTitle: old.tmdbTitle,
+      genres: old.genres,
+      cast: old.cast,
+      releaseDate: old.releaseDate,
+      runtimeSec: old.runtimeSec,
+      stillPath: old.stillPath,
+      episodeTitle: old.episodeTitle,
+      metadataOrigin: old.metadataOrigin,
+    );
   }
 
   /// 同一路径的两次扫描结果是否完全等价：文件没变，派生信息也没变。
-  static bool _sameEntry(ScannedVideo a, ScannedVideo b) {
+  ///
+  /// 远端（Jellyfin / Emby）还会单独比较服务器元数据字段，服务器只改简介
+  /// 或评分时也能触发更新。
+  static bool _sameEntry(
+    ScannedVideo a,
+    ScannedVideo b, {
+    bool compareMetadata = false,
+  }) {
     if (a.title != b.title || a.kind != b.kind) return false;
     if (a.sizeBytes != b.sizeBytes) return false;
     final aModified = a.modified;
     final bModified = b.modified;
     if (aModified == null || bModified == null) {
-      return aModified == bModified;
+      if (aModified != bModified) return false;
+    } else if (aModified.millisecondsSinceEpoch !=
+        bModified.millisecondsSinceEpoch) {
+      return false;
     }
-    return aModified.millisecondsSinceEpoch == bModified.millisecondsSinceEpoch;
+    if (compareMetadata) {
+      if (a.summary != b.summary) return false;
+      if (a.rating != b.rating) return false;
+      if (a.releaseDate != b.releaseDate) return false;
+      if (a.runtimeSec != b.runtimeSec) return false;
+      if (a.tmdbId != b.tmdbId) return false;
+      if (a.tmdbTitle != b.tmdbTitle) return false;
+      if (a.episodeTitle != b.episodeTitle) return false;
+      if (a.genres.join('\u0000') != b.genres.join('\u0000')) return false;
+    }
+    return true;
   }
 
   /// 蓝光原盘：`片名/BDMV/STREAM/*.m2ts`。
@@ -1518,21 +2532,28 @@ class MediaLibrary extends ChangeNotifier {
   /// 批量刮削：为所有条目匹配海报、简介与评分。
   ///
   /// 默认跳过已有海报的条目；force 为 true 时重新匹配并覆盖。
-  Future<void> scrapeAll({bool force = false}) async {
+  /// 测试用：跳过取图线路预热与真实网络探测。
+  @visibleForTesting
+  static bool debugSkipScrapeWarmUp = false;
+
+  /// 批量刮削：为所有条目匹配海报、简介与评分。
+  ///
+  /// 默认跳过已有海报的条目；force 为 true 时重新匹配并覆盖。
+  Future<void> scrapeAll({bool force = false, Set<String>? sourceIds}) async {
     if (scraping) return;
     // 注入刮削日志回调：图片下载等失败必须显性化，否则无从排查
     ScraperService.onLog = _scrapeLog;
     // 后台预热直连 IP 与取图线路，避免第一张图卡在测速上
-    unawaited(ScraperService.warmUp());
+    if (!debugSkipScrapeWarmUp) unawaited(ScraperService.warmUp());
     scraping = true;
     scrapeDone = 0;
     scrapeMatched = 0;
     scrapeTotal = 0;
     scrapeProgress = '准备刮削…';
-    notifyListeners();
+    _publishScrapeProgress();
 
     try {
-      final jobs = _scrapeJobsOf(_videosBySource);
+      final jobs = _scrapeJobsOf(_videosBySource, sourceIds: sourceIds);
       if (!force) {
         // 未完成的条目优先。旧实现严格按媒体源顺序排队：前面有 500+
         // 条已刮削的条目时，应用中途退出会让后面的新内容一直轮不到。
@@ -1568,11 +2589,12 @@ class MediaLibrary extends ChangeNotifier {
           scrapeDone += episodes;
           scrapeMatched += episodes;
           scrapeProgress = '已刮削 $scrapeDone / $scrapeTotal 个条目（跳过已有海报）';
+          _publishScrapeProgress();
           // 早期版本刮削没落 tmdbTitle（海报下显示的是目录名）：
           // 对这类条目按既有 tmdbId 补拉一次详情，把官方名写回库。
           // 只在缺名时触发，补齐后不再产生请求。
           await _backfillTmdbTitle(job);
-          // 不逐条 notify：几百个已刮条目会在一帧内触发几百次全界面重建
+          // 进度只通知进度监听者，不重建首页/全库
           return;
         }
 
@@ -1590,7 +2612,7 @@ class MediaLibrary extends ChangeNotifier {
         scrapeProgress =
             '${networkFailedJobs.length} 个任务因网络失败，'
             '等线路恢复或限流解除后自动重试…';
-        notifyListeners();
+        _publishScrapeProgress();
         var waited = 0;
         while (ScraperService.tmdbCoolingDown && waited < 120) {
           await Future.delayed(const Duration(seconds: 2));
@@ -1598,7 +2620,7 @@ class MediaLibrary extends ChangeNotifier {
         }
         if (!ScraperService.tmdbCoolingDown) {
           scrapeProgress = '线路恢复，自动重试 ${networkFailedJobs.length} 个任务…';
-          notifyListeners();
+          _publishScrapeProgress();
           await _forEachLimited(networkFailedJobs, _scrapeJobConcurrency, (
             job,
           ) async {
@@ -1616,7 +2638,17 @@ class MediaLibrary extends ChangeNotifier {
                 '$unmatched 个未匹配（可在下方手动匹配，或先检测刮削线路）';
     } finally {
       scraping = false;
-      notifyListeners();
+      _publishScrapeProgress();
+      // 刮削期间积压的自动刮削队列：任务结束后再处理合并后的源集合。
+      if (_pendingScrapeSources.isNotEmpty && autoScrapeAfterScan) {
+        final pending = Set<String>.of(_pendingScrapeSources);
+        _pendingScrapeSources.clear();
+        scheduleMicrotask(() {
+          if (!scraping && autoScrapeAfterScan) {
+            unawaited(scrapeAll(sourceIds: pending));
+          }
+        });
+      }
     }
   }
 
@@ -1629,21 +2661,22 @@ class MediaLibrary extends ChangeNotifier {
     final id = job.representative.tmdbId;
     if (id == null) return;
     if ((job.representative.tmdbTitle ?? '').trim().isNotEmpty) return;
+    final sourceId = job.representative.sourceId;
+    final snapshots = {
+      for (final member in job.group)
+        member.path: snapshotOf(member),
+    };
     final details = await ScraperService.fetchTmdbDetails(
       mediaType: job.representative.kind == MediaKind.movie ? 'movie' : 'tv',
       id: id,
     );
     final name = details?.name.trim() ?? '';
     if (name.isEmpty) return;
-    for (final member in job.group) {
-      _updateVideo(
-        member.sourceId,
-        member.path,
-        (video) => video.copyWith(tmdbTitle: name),
-      );
-    }
-    await _persistVideos(job.representative.sourceId);
-    notifyListeners();
+    final updates = <String, ScannedVideo Function(ScannedVideo)>{
+      for (final member in job.group)
+        member.path: (video) => video.copyWith(tmdbTitle: name),
+    };
+    await _commitScrapeUpdates(sourceId, updates, snapshots);
   }
 
   /// 已匹配海报的任务是否可以直接跳过。
@@ -1686,13 +2719,13 @@ class MediaLibrary extends ChangeNotifier {
   Future<void> backfillMissingMedia() async {
     if (scraping) return;
     ScraperService.onLog = _scrapeLog;
-    unawaited(ScraperService.warmUp());
+    if (!debugSkipScrapeWarmUp) unawaited(ScraperService.warmUp());
     scraping = true;
     scrapeDone = 0;
     scrapeMatched = 0;
     scrapeTotal = 0;
     scrapeProgress = '准备补齐剧照…';
-    notifyListeners();
+    _publishScrapeProgress();
 
     try {
       final jobs = _scrapeJobsOf(_videosBySource)
@@ -1715,6 +2748,11 @@ class MediaLibrary extends ChangeNotifier {
       for (final job in jobs) {
         final tvId = job.representative.tmdbId;
         if (tvId == null) continue;
+        final sourceId = job.representative.sourceId;
+        final snapshots = {
+          for (final member in job.group)
+            member.path: snapshotOf(member),
+        };
         final seasonNumber = seasonOf(job.representative);
         _scrapeLog('补齐剧照：${job.representative.title} S$seasonNumber');
         final episodes = await ScraperService.fetchEpisodeStills(
@@ -1722,6 +2760,7 @@ class MediaLibrary extends ChangeNotifier {
           seasonNumber: seasonNumber,
         );
         var downloaded = 0;
+        final updates = <String, ScannedVideo Function(ScannedVideo)>{};
         final stillEntries = episodes.entries
             .where((entry) => entry.value.stillUrl != null)
             .toList();
@@ -1737,27 +2776,31 @@ class MediaLibrary extends ChangeNotifier {
           );
           if (path == null) return;
           for (final member in target) {
-            _updateVideo(
-              member.sourceId,
-              member.path,
-              (video) => video.copyWith(
+            final previousUpdate = updates[member.path];
+            updates[member.path] = (video) {
+              final base = previousUpdate == null
+                  ? video
+                  : previousUpdate(video);
+              return base.copyWith(
                 stillPath: path,
                 episodeTitle: entry.value.title,
-              ),
-            );
+              );
+            };
           }
           downloaded++;
         });
-        if (downloaded > 0) await _persistVideos(job.representative.sourceId);
+        if (updates.isNotEmpty) {
+          await _commitScrapeUpdates(sourceId, updates, snapshots);
+        }
         scrapeDone += job.group.length;
         scrapeProgress =
             '已补齐 $scrapeDone / $scrapeTotal 个条目（本次 $downloaded 张剧照）';
-        notifyListeners();
+        _publishScrapeProgress();
       }
       scrapeProgress = '剧照补齐完成，共 $scrapeDone 个条目';
     } finally {
       scraping = false;
-      notifyListeners();
+      _publishScrapeProgress();
     }
   }
 
@@ -1841,7 +2884,14 @@ class MediaLibrary extends ChangeNotifier {
     _scrapeLog(
       '任务 $scrapeDone+: ${job.representative.title}（${job.group.length}$unit）',
     );
-    notifyListeners();
+    _publishScrapeProgress();
+    // 网络请求开始前捕获条目版本：网络返回期间若被删除、重命名、文件替换
+    // 或手动重匹配，本次结果会被提交阶段丢弃。
+    final snapshots = {
+      for (final member in job.group)
+        member.path: snapshotOf(member),
+    };
+    final sourceId = job.representative.sourceId;
 
     final parsed = ScraperService.parseTitle(job.representative.title);
     // 按聚合条目的类型判断，而不是「任务组里有几个文件」：多版本电影
@@ -2051,50 +3101,49 @@ class MediaLibrary extends ChangeNotifier {
           scrapeMatched += job.group.length;
           matched = true;
         }
-        for (final member in job.group) {
-          final episodeNumber = episodeNumberOfVideo(member);
-          _updateVideo(
-            member.sourceId,
-            member.path,
-            (video) => video.copyWith(
-              posterPath: posterPath,
-              summary: seasonOverview ?? scraped.summary,
-              rating: scraped.rating,
-              backdropPath: scrapedBackdrop,
-              genres: scraped.genres,
-              cast: scraped.cast,
-              releaseDate: seasonAirDate ?? scraped.releaseDate,
-              runtimeSec: seasonRuntimeSec ?? scraped.runtimeSec,
-              episodeTitle: episodeInfos[episodeNumber]?.title,
-              tmdbId: scraped.tmdbId,
-              // TMDB 官方名落库：聚合层与海报墙的展示名都取它
-              tmdbTitle: scraped.name.trim().isEmpty
-                  ? null
-                  : scraped.name.trim(),
-              kind: kindForGenres(video.kind, scraped.genres),
-            ),
-          );
-        }
-        await _persistVideos(job.representative.sourceId);
+        final detailUpdates = <String, ScannedVideo Function(ScannedVideo)>{
+          for (final member in job.group)
+            member.path: (video) {
+              final episodeNumber = episodeNumberOfVideo(member);
+              return video.copyWith(
+                posterPath: posterPath,
+                summary: seasonOverview ?? scraped.summary,
+                rating: scraped.rating,
+                backdropPath: scrapedBackdrop,
+                genres: scraped.genres,
+                cast: scraped.cast,
+                releaseDate: seasonAirDate ?? scraped.releaseDate,
+                runtimeSec: seasonRuntimeSec ?? scraped.runtimeSec,
+                episodeTitle: episodeInfos[episodeNumber]?.title,
+                tmdbId: scraped.tmdbId,
+                // TMDB 官方名落库：聚合层与海报墙的展示名都取它
+                tmdbTitle: scraped.name.trim().isEmpty
+                    ? null
+                    : scraped.name.trim(),
+                kind: kindForGenres(video.kind, scraped.genres),
+                metadataOrigin: ScannedVideo.metadataAuto,
+              );
+            },
+        };
+        await _commitScrapeUpdates(sourceId, detailUpdates, snapshots);
       }
 
       // 剧照落库。图片已缓存到本地：中断后重刮时 downloadPoster 会命中
       // 已下载的文件，只补缺失的，所以这里统一落一次库即可。
       await stillTask;
-      var stillsChanged = false;
+      final stillUpdates = <String, ScannedVideo Function(ScannedVideo)>{};
       for (final entry in stillPaths.entries) {
         for (final member in job.group) {
           if (episodeNumberOfVideo(member) != entry.key) continue;
-          _updateVideo(
-            member.sourceId,
-            member.path,
-            (video) => video.copyWith(stillPath: entry.value),
-          );
-          stillsChanged = true;
+          final previousUpdate = stillUpdates[member.path];
+          stillUpdates[member.path] = (video) {
+            final base = previousUpdate == null ? video : previousUpdate(video);
+            return base.copyWith(stillPath: entry.value);
+          };
         }
       }
-      if (stillsChanged) {
-        await _persistVideos(job.representative.sourceId);
+      if (stillUpdates.isNotEmpty) {
+        await _commitScrapeUpdates(sourceId, stillUpdates, snapshots);
       }
     }
 
@@ -2108,7 +3157,7 @@ class MediaLibrary extends ChangeNotifier {
     scrapeDone += job.group.length;
     _scrapeLog('  完成 $scrapeDone/$scrapeTotal');
     scrapeProgress = '已刮削 $scrapeDone / $scrapeTotal 个条目';
-    notifyListeners();
+    _publishScrapeProgress();
     return matched;
   }
 
@@ -2142,12 +3191,14 @@ class MediaLibrary extends ChangeNotifier {
   /// （如「成何体统」）；group.first 的 title 是原始文件名（如「01~4K」），
   /// 拿它去搜索永远搜不到。
   List<({ScannedVideo representative, List<ScannedVideo> group})> _scrapeJobsOf(
-    Map<String, List<ScannedVideo>> videosBySource,
-  ) {
+    Map<String, List<ScannedVideo>> videosBySource, {
+    Set<String>? sourceIds,
+  }) {
     final jobs = <({ScannedVideo representative, List<ScannedVideo> group})>[];
     for (final entry in videosBySource.entries) {
       // 「显示并刮削」关闭的源不参与刮削
       if (!sourceEnabled(entry.key)) continue;
+      if (sourceIds != null && !sourceIds.contains(entry.key)) continue;
       final videos = entry.value;
       final aggregated = aggregate(videos);
       final grouped = <String, List<ScannedVideo>>{};
@@ -2249,13 +3300,14 @@ class MediaLibrary extends ChangeNotifier {
     Map<String, Map<String, Object?>> results,
   ) async {
     var updated = 0;
+    var anyChanged = false;
     for (final entry in _videosBySource.entries) {
       final videos = entry.value;
-      var changed = false;
-      for (var i = 0; i < videos.length; i++) {
-        final data = results[videos[i].path];
+      final upserts = <ScannedVideo>[];
+      for (final video in videos) {
+        final data = results[video.path];
         if (data == null) continue;
-        videos[i] = videos[i].copyWith(
+        final next = video.copyWith(
           posterPath: data['posterPath'] as String?,
           backdropPath: data['backdropPath'] as String?,
           summary: data['summary'] as String?,
@@ -2264,13 +3316,23 @@ class MediaLibrary extends ChangeNotifier {
           stillPath: data['stillPath'] as String?,
           episodeTitle: data['episodeTitle'] as String?,
           tmdbTitle: data['tmdbTitle'] as String?,
+          metadataOrigin: ScannedVideo.metadataAuto,
         );
-        changed = true;
+        upserts.add(next);
         updated++;
       }
-      if (changed) await _persistVideos(entry.key);
+      if (upserts.isEmpty) continue;
+      await _db.commitScan(
+        ScanDelta(sourceId: entry.key, upserts: upserts),
+      );
+      for (final next in upserts) {
+        final index = videos.indexWhere((video) => video.path == next.path);
+        if (index >= 0) videos[index] = next;
+        _bumpVideoRevision(entry.key, next.path);
+      }
+      anyChanged = true;
     }
-    notifyListeners();
+    if (anyChanged) _notifyContentChanged();
     return updated;
   }
 
@@ -2390,14 +3452,20 @@ class MediaLibrary extends ChangeNotifier {
       }
     }
 
-    for (final member in members) {
-      final episodeNumber = episodeNumberOfVideo(member);
-      final hasStill = episodeStillPaths.containsKey(episodeNumber);
-      final hasEpisodeTitle = episodeTitles.containsKey(episodeNumber);
-      _updateVideo(
-        member.sourceId,
-        member.path,
-        (video) => video.copyWith(
+    final sourceId = target.sourceId;
+    var written = 0;
+    await _serializedBySource(sourceId, () async {
+      final list = _videosBySource[sourceId];
+      if (list == null) return;
+      final updates = <String, ScannedVideo>{};
+      for (final member in members) {
+        final index = list.indexWhere((video) => video.path == member.path);
+        if (index < 0) continue;
+        final video = list[index];
+        final episodeNumber = episodeNumberOfVideo(video);
+        final hasStill = episodeStillPaths.containsKey(episodeNumber);
+        final hasEpisodeTitle = episodeTitles.containsKey(episodeNumber);
+        updates[video.path] = video.copyWith(
           posterPath: poster,
           // 换了条目但新图没取到：宁可回占位图，也不要继续显示
           // 上一部片的旧海报/剧照。
@@ -2423,23 +3491,23 @@ class MediaLibrary extends ChangeNotifier {
               ? null
               : candidate.name.trim(),
           kind: kindForGenres(video.kind, genres),
-        ),
+          metadataOrigin: ScannedVideo.metadataManual,
+        );
+      }
+      if (updates.isEmpty) return;
+      await _db.commitScan(
+        ScanDelta(sourceId: sourceId, upserts: updates.values.toList()),
       );
-    }
-    await _persistVideos(target.sourceId);
-    notifyListeners();
+      for (final entry in updates.entries) {
+        final index = list.indexWhere((video) => video.path == entry.key);
+        if (index >= 0) list[index] = entry.value;
+        // 手动重匹配后，进行中的旧刮削任务结果全部失效。
+        _bumpVideoRevision(sourceId, entry.key);
+      }
+      written = updates.length;
+    });
+    if (written > 0) _notifyContentChanged(sourceId);
     return poster;
-  }
-
-  void _updateVideo(
-    String sourceId,
-    String path,
-    ScannedVideo Function(ScannedVideo video) update,
-  ) {
-    final list = _videosBySource[sourceId];
-    if (list == null) return;
-    final index = list.indexWhere((video) => video.path == path);
-    if (index >= 0) list[index] = update(list[index]);
   }
 
   Future<String?> _downloadBackdrop(ScrapeResult result) async {
@@ -2493,6 +3561,7 @@ class MediaLibrary extends ChangeNotifier {
   }
 
   static List<ScannedVideo> aggregate(List<ScannedVideo> videos) {
+    aggregateComputeCount++;
     final byFolder = <String, List<ScannedVideo>>{};
     for (final video in videos) {
       // 花絮不再丢弃：保留在同一部剧的组里，详情页单独分区展示

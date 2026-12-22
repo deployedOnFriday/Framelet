@@ -10,6 +10,7 @@ import '../pages/detail_page.dart';
 import '../pages/player_page.dart';
 import '../services/media_library.dart';
 import '../services/playback_history.dart';
+import '../services/recent_playback.dart';
 import '../widgets/banner_carousel.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/recent_playback_card.dart';
@@ -282,9 +283,14 @@ class _HomePageState extends State<HomePage>
   /// 首页轮播：启动/内容变化后随机挑选一次，避免每次重建都变。
   List<MediaItem>? _bannerCache;
   String _bannerSignature = '';
+  int _bannerContentVersion = -1;
 
   List<MediaItem> _bannerItems() {
     final library = MediaLibrary.instance;
+    final cached = _bannerCache;
+    if (cached != null && _bannerContentVersion == library.contentVersion) {
+      return cached;
+    }
     final all = <ScannedVideo>[];
     for (final kind in MediaKind.values) {
       all.addAll(library.byKind(kind));
@@ -292,17 +298,21 @@ class _HomePageState extends State<HomePage>
     if (all.isEmpty) {
       _bannerCache = null;
       _bannerSignature = '';
+      _bannerContentVersion = library.contentVersion;
       return const [];
     }
     final signature = all
         .map((video) => '${video.sourceId}|${video.path}|${video.posterPath}')
         .join('\u0000');
-    final cached = _bannerCache;
-    if (cached != null && signature == _bannerSignature) return cached;
+    if (cached != null && signature == _bannerSignature) {
+      _bannerContentVersion = library.contentVersion;
+      return cached;
+    }
     final shuffled = [for (final video in all) ?toMediaItem(video)]
       ..shuffle(HomePage.bannerShuffleRandom);
     _bannerCache = shuffled.take(6).toList();
     _bannerSignature = signature;
+    _bannerContentVersion = library.contentVersion;
     return _bannerCache!;
   }
 
@@ -312,60 +322,22 @@ class _HomePageState extends State<HomePage>
 
   List<MediaItem> _sectionItems(MediaKind kind) {
     final library = MediaLibrary.instance;
-    return [for (final video in library.byKind(kind)) ?toMediaItem(video)]
-        .take(_wallColumns * _wallRows)
-        .toList();
+    final limit = _wallColumns * _wallRows;
+    final items = <MediaItem>[];
+    // 惰性转换：取够展示数量即停止，避免为首页把整个分类全部转成 UI 模型。
+    for (final video in library.byKind(kind)) {
+      final item = toMediaItem(video);
+      if (item != null) items.add(item);
+      if (items.length >= limit) break;
+    }
+    return items;
   }
 
-  List<HistoryEntry> _recentEntries() {
-    final library = MediaLibrary.instance;
-    final result = <HistoryEntry>[];
-    final seen = <String>{};
-    for (final entry in PlaybackHistory.instance.entries) {
-      final video = library.findVideo(entry.sourceId, entry.path);
-      // 先按作品去重再判断完播：如果最新一集已看完，不应让更早
-      // 没看完的那集顶上来。
-      if (!seen.add(_recentGroupKey(entry, video))) continue;
-      if (entry.finished) continue;
-      // 已隐藏的影片不再出现在首页「最近播放」里，否则同步后又像
-      // 没隐藏成功一样被刷回首页。
-      if (video != null && library.isHiddenVideo(video)) continue;
-      // 播放历史按集/版本保存（各自独立续播），但首页同一部作品只展示
-      // 最新一条，否则连播几集或多版本电影会让整排都是同一部片。
-      result.add(entry);
-      if (result.length >= 3) break;
-    }
-    return result;
-  }
-
-  /// 最近播放的去重键：同一部剧 / 同一部电影（含多版本）只留最新一条。
-  String _recentGroupKey(HistoryEntry entry, ScannedVideo? video) {
-    if (video == null) return '${entry.sourceId}|${entry.path}';
-    final library = MediaLibrary.instance;
-    final aggregate = library.resolveAggregated(video);
-    if (video.kind == MediaKind.movie) {
-      final tmdbId = video.tmdbId ?? aggregate.tmdbId;
-      if (tmdbId != null) {
-        return 'movie|${video.sourceId}|tmdb|$tmdbId';
-      }
-      final rawTitle =
-          (MediaLibrary.officialTitleOf(video) ??
-                  MediaLibrary.officialTitleOf(aggregate) ??
-                  '')
-              .trim();
-      if (rawTitle.isNotEmpty) {
-        return 'movie|${video.sourceId}|title|${rawTitle.toLowerCase()}';
-      }
-      return '${video.sourceId}|${video.path}';
-    }
-    final rawTitle = (MediaLibrary.officialTitleOf(aggregate) ?? aggregate.title)
-        .trim();
-    final title = MediaLibrary.normalizeSeriesTitle(
-      MediaLibrary.seriesTitleForDisplay(rawTitle),
-    );
-    final key = title.isEmpty ? rawTitle : title;
-    return 'series|${aggregate.sourceId}|${key.toLowerCase()}';
-  }
+  List<HistoryEntry> _recentEntries() => RecentPlaybackResolver.entries(
+    library: MediaLibrary.instance,
+    history: PlaybackHistory.instance.entries,
+    limit: 3,
+  );
 
   @override
   bool get wantKeepAlive => true;
@@ -479,15 +451,20 @@ class _HomePageState extends State<HomePage>
   Future<void> _removeRecent(HistoryEntry entry) async {
     final title = _historyItem(entry).title;
     final library = MediaLibrary.instance;
-    final key = _recentGroupKey(
+    final key = RecentPlaybackResolver.groupKey(
       entry,
       library.findVideo(entry.sourceId, entry.path),
+      library,
     );
     // 卡片代表的是一整部剧：移除时把同组各集的进度一起清掉，
     // 否则下一集会在卡片消失后立刻顶上来。
     final removal = PlaybackHistory.instance.removeWhere(
       (item) =>
-          _recentGroupKey(item, library.findVideo(item.sourceId, item.path)) ==
+          RecentPlaybackResolver.groupKey(
+            item,
+            library.findVideo(item.sourceId, item.path),
+            library,
+          ) ==
           key,
     );
     if (mounted) setState(() {});

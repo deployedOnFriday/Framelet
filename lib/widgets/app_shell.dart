@@ -117,19 +117,52 @@ class _AppShellState extends State<AppShell>
     }
     setState(() => _syncing = true);
     try {
-      final count = await library.syncAll();
+      final report = await library.syncAllWithReport();
       if (!mounted) return;
-      if (count > 0) {
+      if (report.results.isEmpty) {
+        _showMessage('同步未成功，请在设置中检查媒体源配置');
+        return;
+      }
+      if (report.busyCount > 0 && report.syncedCount == 0) {
+        _showMessage('已有同步任务正在执行，请稍候重试');
+        return;
+      }
+      if (report.failedCount == 0) {
+        final partial = report.partialCount > 0
+            ? '（${report.partialCount} 个源部分完成）'
+            : '';
         _showMessage(
-          '媒体库已同步 · 共 ${library.sources.length} 个媒体源、'
+          '媒体库已同步$partial · 共 ${report.syncedCount} 个媒体源、'
           '${_totalVideoCount(library)} 个视频文件',
         );
+      } else if (report.syncedCount > 0) {
+        _showSnackBar(
+          '已同步 ${report.syncedCount} 个源，${report.failedCount} 个失败：'
+          '${report.failedSourceNames}',
+          retry: true,
+        );
       } else {
-        _showMessage('同步未成功，请在设置中检查媒体源配置');
+        _showSnackBar(
+          '同步失败：${report.failedSourceNames.isEmpty ? '请检查媒体源配置' : report.failedSourceNames}',
+          retry: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _syncing = false);
     }
+  }
+
+  void _showSnackBar(String message, {bool retry = false}) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          action: retry
+              ? SnackBarAction(label: '重试', onPressed: _syncNow)
+              : null,
+        ),
+      );
   }
 
   int _totalVideoCount(MediaLibrary library) {

@@ -155,7 +155,14 @@ class ScannedVideo {
     this.episodeTitle,
     this.tmdbId,
     this.tmdbTitle,
+    this.metadataOrigin,
   });
+
+  /// 元数据来源标识：区分用户手动匹配、自动刮削与远端服务器元数据。
+  /// 旧版本落库的记录没有该字段（null），合并远端刷新时保守视为手动匹配。
+  static const metadataManual = 'manual';
+  static const metadataAuto = 'auto';
+  static const metadataRemote = 'remote';
 
   final String sourceId;
   final String path;
@@ -201,6 +208,9 @@ class ScannedVideo {
   /// TMDB 官方剧名（聚合展示优先用它）。
   final String? tmdbTitle;
 
+  /// 元数据来源（manual / auto / remote）；null 表示旧数据未记录。
+  final String? metadataOrigin;
+
   /// 是否已刮削（有海报或已匹配 TMDB）。未刮条目仍会以渐变封面展示。
   bool get isScraped => posterPath != null || tmdbId != null;
 
@@ -227,6 +237,7 @@ class ScannedVideo {
     'episodeTitle': episodeTitle,
     'tmdbId': tmdbId,
     'tmdbTitle': tmdbTitle,
+    'metadataOrigin': metadataOrigin,
   };
 
   factory ScannedVideo.fromJson(Map<String, Object?> json) => ScannedVideo(
@@ -256,6 +267,7 @@ class ScannedVideo {
     episodeTitle: json['episodeTitle'] as String?,
     tmdbId: (json['tmdbId'] as num?)?.toInt(),
     tmdbTitle: json['tmdbTitle'] as String?,
+    metadataOrigin: json['metadataOrigin'] as String?,
   );
 
   ScannedVideo copyWith({
@@ -275,6 +287,8 @@ class ScannedVideo {
     String? episodeTitle,
     int? tmdbId,
     String? tmdbTitle,
+    String? metadataOrigin,
+    bool clearMetadataOrigin = false,
     bool clearPoster = false,
     bool clearBackdrop = false,
     bool clearStill = false,
@@ -302,6 +316,9 @@ class ScannedVideo {
         : (episodeTitle ?? this.episodeTitle),
     tmdbId: clearTmdbId ? null : (tmdbId ?? this.tmdbId),
     tmdbTitle: tmdbTitle ?? this.tmdbTitle,
+    metadataOrigin: clearMetadataOrigin
+        ? null
+        : (metadataOrigin ?? this.metadataOrigin),
   );
 
   /// 清空所有图片文件路径，保留 TMDB 元数据，供「清除缓存」使用。
@@ -322,17 +339,32 @@ class ScannedVideo {
     episodeTitle: episodeTitle,
     tmdbId: tmdbId,
     tmdbTitle: tmdbTitle,
+    metadataOrigin: metadataOrigin,
   );
 }
 
 /// 一次目录扫描的结果。
 class ScanResult {
-  const ScanResult({required this.videos, this.truncated = false});
+  const ScanResult({
+    required this.videos,
+    this.truncated = false,
+    this.failedDirectories = const [],
+    this.truncationReason,
+  });
 
   final List<ScannedVideo> videos;
 
   /// 是否因为视频数量达到上限而提前结束。
   final bool truncated;
+
+  /// 读取失败的子目录（根目录失败会直接抛出，不会走到这里）。
+  final List<String> failedDirectories;
+
+  /// 触发数量上限时的原因说明。
+  final String? truncationReason;
+
+  /// 本次扫描是否完整覆盖了全部目录。只有完整扫描才允许推断删除。
+  bool get complete => !truncated && failedDirectories.isEmpty;
 }
 
 /// 把扫描到的视频转成 UI 使用的 MediaItem，避免分类页关心文件细节。

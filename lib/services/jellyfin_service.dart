@@ -61,6 +61,15 @@ class JellyfinService {
 
   static final Map<String, JellyfinSession> _sessions = {};
 
+  /// 测试用：替换 HTTP 请求实现，便于验证分页失败、字段缺失等情况。
+  static Future<Map<String, Object?>> Function(
+    Uri uri, {
+    String? token,
+    String method,
+    String? body,
+  })?
+  requestOverrideForTesting;
+
   static String _authHeader() =>
       'MediaBrowser Client="$_clientName", Device="$_deviceName", '
       'DeviceId="$_deviceId", Version="0.1"';
@@ -139,15 +148,90 @@ class JellyfinService {
   }) async {
     final session = await connect(source, password, force: true);
     onProgress?.call('已连接 ${session.serverName}，正在读取媒体库…');
-    final items = await _fetchItems(session);
-    onProgress?.call('读取到 ${items.length} 个条目，正在整理…');
 
     final videos = <ScannedVideo>[];
-    for (final item in items) {
-      final video = await videoFromItem(source, session, item);
-      if (video != null) videos.add(video);
+    final firstPageImages = <(int, Map<String, Object?>)>[];
+    final deferredImages = <(int, Map<String, Object?>)>[];
+    Future<void>? firstPageImagesTask;
+    var converted = 0;
+    var pageIndex = 0;
+    await _fetchItemsPaged(session, (items) async {
+      onProgress?.call(
+        '正在整理第 ${converted + 1} - ${converted + items.length} 个条目…',
+      );
+      final firstPage = pageIndex == 0;
+      for (final item in items) {
+        // 先转换元数据；图片下载与分页读取并行或延后。
+        final video = await videoFromItem(
+          source,
+          session,
+          item,
+          downloadImages: false,
+        );
+        if (video != null) {
+          final entry = (videos.length, item);
+          videos.add(video);
+          if (firstPage) {
+            firstPageImages.add(entry);
+          } else {
+            // 非首屏图片延迟到全部页读完后再下载。
+            deferredImages.add(entry);
+          }
+        }
+        converted++;
+      }
+      if (firstPage &&
+          firstPageImages.isNotEmpty &&
+          firstPageImagesTask == null) {
+        firstPageImagesTask = _downloadImagesForEntries(
+          session,
+          videos,
+          firstPageImages,
+        );
+      }
+      pageIndex++;
+    });
+    if (firstPageImagesTask != null) await firstPageImagesTask;
+    if (deferredImages.isNotEmpty) {
+      onProgress?.call('正在下载非首屏图片（${deferredImages.length} 个条目）…');
+      await _downloadImagesForEntries(session, videos, deferredImages);
     }
     return ScanResult(videos: videos);
+  }
+
+  static Future<void> _downloadImagesForEntries(
+    JellyfinSession session,
+    List<ScannedVideo> videos,
+    List<(int, Map<String, Object?>)> entries,
+  ) {
+    return _forEachLimited(entries, 4, (entry) async {
+      final video = videos[entry.$1];
+      final images = await _downloadImages(session, entry.$2);
+      if (images.posterPath == null && images.stillPath == null) return;
+      videos[entry.$1] = video.copyWith(
+        posterPath: images.posterPath,
+        stillPath: images.stillPath,
+      );
+    });
+  }
+
+  static Future<void> _forEachLimited<T>(
+    List<T> items,
+    int limit,
+    Future<void> Function(T item) action,
+  ) async {
+    if (items.isEmpty) return;
+    var next = 0;
+    Future<void> worker() async {
+      while (true) {
+        final index = next++;
+        if (index >= items.length) return;
+        await action(items[index]);
+      }
+    }
+
+    final count = limit < items.length ? limit : items.length;
+    await Future.wait([for (var i = 0; i < count; i++) worker()]);
   }
 
   /// 播放地址：`jf://movie/{itemId}` 直取；剧集按集号回查服务器。
@@ -303,9 +387,11 @@ class JellyfinService {
     return (season: season, episode: episode);
   }
 
-  static Future<List<Map<String, Object?>>> _fetchItems(
+  static Future<void> _fetchItemsPaged(
     JellyfinSession session,
-  ) async {
+    Future<void> Function(List<Map<String, Object?>> items) onPage, {
+    int pageSize = 500,
+  }) async {
     const fields = <String>[
       'Path',
       'Overview',
@@ -324,9 +410,7 @@ class JellyfinService {
       'ImageTags',
       'BackdropImageTags',
     ];
-    final result = <Map<String, Object?>>[];
     var startIndex = 0;
-    const pageSize = 500;
     while (true) {
       final uri = Uri.parse('${session.baseUrl}/Users/${session.userId}/Items')
           .replace(
@@ -345,15 +429,34 @@ class JellyfinService {
           );
       final body = await _request(uri, token: session.token);
       final items = body['Items'];
-      if (items is! List || items.isEmpty) break;
-      for (final item in items) {
-        if (item is Map) {
-          result.add(item.cast<String, Object?>());
-        }
+      if (items is! List) {
+        throw const JellyfinException('服务器返回的数据缺少媒体项列表');
       }
-      if (items.length < pageSize) break;
-      startIndex += items.length;
+      if (items.isEmpty) break;
+      final page = <Map<String, Object?>>[];
+      for (final item in items) {
+        if (item is! Map) {
+          throw const JellyfinException('服务器返回的媒体项格式错误');
+        }
+        page.add(item.cast<String, Object?>());
+      }
+      await onPage(page);
+      if (page.length < pageSize) break;
+      startIndex += page.length;
     }
+  }
+
+  /// 测试用：按页拉取并返回全部媒体项，可自定义页大小验证分页异常。
+  static Future<List<Map<String, Object?>>> fetchItemsForTesting(
+    JellyfinSession session, {
+    int pageSize = 500,
+  }) async {
+    final result = <Map<String, Object?>>[];
+    await _fetchItemsPaged(
+      session,
+      (items) async => result.addAll(items),
+      pageSize: pageSize,
+    );
     return result;
   }
 
@@ -397,33 +500,11 @@ class JellyfinService {
         ? int.tryParse('${providerIds['Tmdb'] ?? ''}')
         : null;
 
-    final posterItemId = isEpisode ? seriesId : id;
-    final posterTag = isEpisode
-        ? item['SeriesPrimaryImageTag'] as String?
-        : (item['ImageTags'] is Map
-              ? (item['ImageTags'] as Map)['Primary'] as String?
-              : null);
-    final posterUrl = posterTag == null
-        ? null
-        : '${session.baseUrl}/Items/$posterItemId/Images/Primary'
-              '?maxHeight=600&quality=88&api_key=${session.token}';
-    final episodeThumbUrl = isEpisode
-        ? '${session.baseUrl}/Items/$id/Images/Primary'
-              '?maxHeight=360&quality=85&api_key=${session.token}'
-        : null;
-
-    final posterPath = !downloadImages || posterUrl == null
-        ? null
-        : await ScraperService.downloadPoster(
-            posterUrl,
-            cacheKey: 'jf-poster-$posterItemId',
-          );
-    final stillPath = !downloadImages || episodeThumbUrl == null
-        ? null
-        : await ScraperService.downloadPoster(
-            episodeThumbUrl,
-            cacheKey: 'jf-still-$id',
-          );
+    final images = downloadImages
+        ? await _downloadImages(session, item)
+        : (posterPath: null as String?, stillPath: null as String?);
+    final posterPath = images.posterPath;
+    final stillPath = images.stillPath;
 
     return ScannedVideo(
       sourceId: source.id,
@@ -444,7 +525,55 @@ class JellyfinService {
       episodeTitle: isEpisode ? name : null,
       tmdbId: tmdbId,
       tmdbTitle: isEpisode ? seriesName : name,
+      metadataOrigin: ScannedVideo.metadataRemote,
     );
+  }
+
+  static Future<({String? posterPath, String? stillPath})> _downloadImages(
+    JellyfinSession session,
+    Map<String, Object?> item,
+  ) async {
+    final id = (item['Id'] as String?)?.trim() ?? '';
+    if (id.isEmpty) return (posterPath: null, stillPath: null);
+    final isEpisode = (item['Type'] as String?) == 'Episode';
+    final seriesId = (item['SeriesId'] as String?)?.trim() ?? '';
+    final posterItemId = isEpisode ? seriesId : id;
+    final posterTag = isEpisode
+        ? item['SeriesPrimaryImageTag'] as String?
+        : (item['ImageTags'] is Map
+              ? (item['ImageTags'] as Map)['Primary'] as String?
+              : null);
+    final posterUrl = posterTag == null || posterItemId.isEmpty
+        ? null
+        : '${session.baseUrl}/Items/$posterItemId/Images/Primary'
+              '?maxHeight=600&quality=88&api_key=${session.token}';
+    final episodeThumbUrl = isEpisode
+        ? '${session.baseUrl}/Items/$id/Images/Primary'
+              '?maxHeight=360&quality=85&api_key=${session.token}'
+        : null;
+    String? posterPath;
+    String? stillPath;
+    if (posterUrl != null) {
+      try {
+        posterPath = await ScraperService.downloadPoster(
+          posterUrl,
+          cacheKey: 'jf-poster-$posterItemId',
+        );
+      } catch (_) {
+        posterPath = null;
+      }
+    }
+    if (episodeThumbUrl != null) {
+      try {
+        stillPath = await ScraperService.downloadPoster(
+          episodeThumbUrl,
+          cacheKey: 'jf-still-$id',
+        );
+      } catch (_) {
+        stillPath = null;
+      }
+    }
+    return (posterPath: posterPath, stillPath: stillPath);
   }
 
   static String _two(int value) => value.toString().padLeft(2, '0');
@@ -502,6 +631,10 @@ class JellyfinService {
     String method = 'GET',
     String? body,
   }) async {
+    final override = requestOverrideForTesting;
+    if (override != null) {
+      return override(uri, token: token, method: method, body: body);
+    }
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
       ..userAgent = 'Framelet/0.1';

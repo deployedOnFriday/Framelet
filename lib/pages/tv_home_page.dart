@@ -10,6 +10,7 @@ import '../pages/detail_page.dart';
 import '../pages/player_page.dart';
 import '../services/media_library.dart';
 import '../services/playback_history.dart';
+import '../services/recent_playback.dart';
 import '../widgets/banner_carousel.dart';
 import '../widgets/tv_poster_card.dart';
 import '../widgets/tv_poster_grid.dart';
@@ -37,6 +38,7 @@ class _TvHomePageState extends State<TvHomePage>
 
   List<MediaItem>? _bannerCache;
   String _bannerSignature = '';
+  int _bannerContentVersion = -1;
 
   @override
   void initState() {
@@ -264,6 +266,10 @@ class _TvHomePageState extends State<TvHomePage>
 
   List<MediaItem> _bannerItems() {
     final library = MediaLibrary.instance;
+    final cached = _bannerCache;
+    if (cached != null && _bannerContentVersion == library.contentVersion) {
+      return cached;
+    }
     final all = <ScannedVideo>[];
     for (final kind in MediaKind.values) {
       all.addAll(library.byKind(kind));
@@ -271,69 +277,42 @@ class _TvHomePageState extends State<TvHomePage>
     if (all.isEmpty) {
       _bannerCache = null;
       _bannerSignature = '';
+      _bannerContentVersion = library.contentVersion;
       return const [];
     }
     final signature = all
         .map((video) => '${video.sourceId}|${video.path}|${video.posterPath}')
         .join('\u0000');
-    final cached = _bannerCache;
-    if (cached != null && signature == _bannerSignature) return cached;
+    if (cached != null && signature == _bannerSignature) {
+      _bannerContentVersion = library.contentVersion;
+      return cached;
+    }
     final shuffled = [for (final video in all) ?toMediaItem(video)]
       ..shuffle(Random(signature.hashCode));
     _bannerCache = shuffled.take(6).toList();
     _bannerSignature = signature;
+    _bannerContentVersion = library.contentVersion;
     return _bannerCache!;
   }
 
   List<MediaItem> _sectionItems(MediaKind kind) {
     final library = MediaLibrary.instance;
-    return [for (final video in library.byKind(kind)) ?toMediaItem(video)]
-        .take(_sectionRowColumns * _sectionRows)
-        .toList();
+    final limit = _sectionRowColumns * _sectionRows;
+    final items = <MediaItem>[];
+    for (final video in library.byKind(kind)) {
+      final item = toMediaItem(video);
+      if (item != null) items.add(item);
+      if (items.length >= limit) break;
+    }
+    return items;
   }
 
-  /// 继续观看：同一部作品只留最近一条，最多 8 条。
-  List<HistoryEntry> _recentEntries() {
-    final library = MediaLibrary.instance;
-    final result = <HistoryEntry>[];
-    final seen = <String>{};
-    for (final entry in PlaybackHistory.instance.entries) {
-      final video = library.findVideo(entry.sourceId, entry.path);
-      if (entry.finished) continue;
-      if (video != null && library.isHiddenVideo(video)) continue;
-      final key = video == null
-          ? '${entry.sourceId}|${entry.path}'
-          : _groupKey(entry, video);
-      if (!seen.add(key)) continue;
-      result.add(entry);
-      if (result.length >= 8) break;
-    }
-    return result;
-  }
-
-  String _groupKey(HistoryEntry entry, ScannedVideo video) {
-    final library = MediaLibrary.instance;
-    final aggregate = library.resolveAggregated(video);
-    if (video.kind == MediaKind.movie) {
-      final tmdbId = video.tmdbId ?? aggregate.tmdbId;
-      if (tmdbId != null) return 'movie|${video.sourceId}|tmdb|$tmdbId';
-      final title =
-          (MediaLibrary.officialTitleOf(video) ??
-                  MediaLibrary.officialTitleOf(aggregate) ??
-                  '')
-              .trim();
-      if (title.isNotEmpty) {
-        return 'movie|${video.sourceId}|title|${title.toLowerCase()}';
-      }
-      return '${video.sourceId}|${video.path}';
-    }
-    final rawTitle =
-        (MediaLibrary.officialTitleOf(aggregate) ?? aggregate.title).trim();
-    final title = MediaLibrary.normalizeSeriesTitle(
-      MediaLibrary.seriesTitleForDisplay(rawTitle),
-    );
-    return 'series|${aggregate.sourceId}|${(title.isEmpty ? rawTitle : title).toLowerCase()}';
-  }
+  /// 继续观看：与普通首页共享筛选规则，最多展示 8 条。
+  List<HistoryEntry> _recentEntries() => RecentPlaybackResolver.entries(
+    library: MediaLibrary.instance,
+    history: PlaybackHistory.instance.entries,
+    limit: 8,
+  );
 
   MediaItem _historyItem(HistoryEntry entry) {
     final video = MediaLibrary.instance.findVideo(entry.sourceId, entry.path);

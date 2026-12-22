@@ -384,15 +384,20 @@ class WebDavService {
     MediaSource source,
     String password, {
     void Function(String message)? onProgress,
+    int maxVideos = maxVideoCount,
   }) async {
     final client = _client(source, password);
     final videos = <ScannedVideo>[];
+    final failedDirectories = <String>[];
     var truncated = false;
+    String? truncationReason;
     final root = _normalizeDirectory(source.address, source.directory);
     final visited = <String>{};
-    // 根目录读取失败时记录原因：扫出 0 条多半是这里出的问题，
-    // 静默吞掉会让用户只看到「0 条」而不知道哪错了。
-    var rootError = '';
+
+    String rootFailure(String cause) =>
+        '无法读取 WebDAV 目录 $root：$cause。'
+        '常见原因：① 地址已含 /dav 时「目录」里不要再填 /dav；'
+        '② 账号或密码不对；③ 服务端未开启 WebDAV。';
 
     // 队列元素：目录路径、已确定分类（null=待定）
     final queue = <(String, MediaKind?)>[(root, null)];
@@ -408,18 +413,25 @@ class WebDavService {
       try {
         entries = await client.readDir(dirPath);
       } catch (error) {
-        // 单个目录失败不中断整体扫描
-        onProgress?.call('跳过无法读取的目录 $dirPath：$error');
         if (dirPath == root) {
-          rootError = '$error';
+          // 根目录读失败：整次扫描失败，上层保留上次成功快照。
+          throw StateError(rootFailure('$error'));
         }
+        // 子目录失败：记录失败目录，进入部分完成路径，暂缓推断删除。
+        failedDirectories.add(dirPath);
+        onProgress?.call('跳过无法读取的目录 $dirPath：$error');
         continue;
       }
 
       for (final entry in entries) {
-        final name = entry.name ?? '';
-        final path = entry.path ?? '';
-        if (name.isEmpty || path.isEmpty) continue;
+        final name = entry.name;
+        final path = entry.path;
+        if (name == null || path == null || name.isEmpty || path.isEmpty) {
+          // 返回体缺字段时不能当作空目录，按失败处理以保护现有索引。
+          throw StateError(
+            'WebDAV 返回的目录条目缺少名称或路径，已中止本次扫描以保护现有媒体库',
+          );
+        }
 
         if (entry.isDir ?? false) {
           if (isSystemFolder(name)) continue;
@@ -430,9 +442,11 @@ class WebDavService {
         if (!isVideoFile(name)) continue;
         // 花絮/预告不在此处丢弃：聚合与详情页会把它们单独分区展示
         // （集数只统计正片，海报墙不会混入花絮）
-        if (videos.length >= maxVideoCount) {
-          onProgress?.call('已达到扫描上限 $maxVideoCount 个文件，停止深入');
+        if (videos.length >= maxVideos) {
           truncated = true;
+          truncationReason =
+              '已达到扫描上限 $maxVideos 个文件，停止深入（建议拆分媒体源）';
+          onProgress?.call(truncationReason);
           break;
         }
         videos.add(
@@ -449,15 +463,12 @@ class WebDavService {
       if (truncated) break;
     }
 
-    // 根目录读不了 + 一无所获：把根因抛出去，别让用户对着 0 条猜。
-    if (videos.isEmpty && rootError.isNotEmpty) {
-      throw StateError(
-        '无法读取 WebDAV 目录 $root：$rootError。'
-        '常见原因：① 地址已含 /dav 时「目录」里不要再填 /dav；'
-        '② 账号或密码不对；③ 服务端未开启 WebDAV。',
-      );
-    }
-    return ScanResult(videos: videos, truncated: truncated);
+    return ScanResult(
+      videos: videos,
+      truncated: truncated,
+      failedDirectories: failedDirectories,
+      truncationReason: truncationReason,
+    );
   }
 
   static bool isVideoFile(String name) {

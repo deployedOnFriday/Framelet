@@ -23,6 +23,7 @@ class LocalMediaService {
   static Future<ScanResult> scan(
     MediaSource source, {
     void Function(String message)? onProgress,
+    int maxVideos = maxVideoCount,
   }) async {
     final root = Directory(source.location);
     if (!await root.exists()) {
@@ -30,22 +31,34 @@ class LocalMediaService {
     }
 
     final videos = <ScannedVideo>[];
+    final failedDirectories = <String>[];
     final visited = <String>{};
     var truncated = false;
+    String? truncationReason;
     final queue = <({Directory directory, MediaKind? kind})>[
       (directory: root, kind: null),
     ];
+    final rootKey = normalizePath(root.path).toLowerCase();
 
     while (queue.isNotEmpty) {
       final current = queue.removeAt(0);
-      final key = normalizePath(current.directory.path).toLowerCase();
+      final currentPath = normalizePath(current.directory.path);
+      final key = currentPath.toLowerCase();
       if (!visited.add(key)) continue;
 
       onProgress?.call('正在读取 ${current.directory.path}');
       final List<FileSystemEntity> entries;
       try {
         entries = await current.directory.list(followLinks: false).toList();
-      } on FileSystemException {
+      } on FileSystemException catch (error) {
+        if (key == rootKey) {
+          // 根目录读取失败必须显式失败，让上层保留上次成功快照。
+          throw StateError(
+            '无法读取目录 ${root.path}：${error.message}'
+            '${error.osError == null ? '' : '（${error.osError?.message}）'}',
+          );
+        }
+        failedDirectories.add(currentPath);
         onProgress?.call('跳过无法读取的目录 ${current.directory.path}');
         continue;
       }
@@ -68,9 +81,11 @@ class LocalMediaService {
         }
         if (entry is! File || !WebDavService.isVideoFile(name)) continue;
         // 花絮/预告保留：详情页单独分区展示，海报墙不计入正片集数
-        if (videos.length >= maxVideoCount) {
-          onProgress?.call('已达到扫描上限 $maxVideoCount 个文件，停止深入');
+        if (videos.length >= maxVideos) {
           truncated = true;
+          truncationReason =
+              '已达到扫描上限 $maxVideos 个文件，停止深入（建议拆分媒体源）';
+          onProgress?.call(truncationReason);
           break;
         }
 
@@ -96,7 +111,12 @@ class LocalMediaService {
       }
       if (truncated) break;
     }
-    return ScanResult(videos: videos, truncated: truncated);
+    return ScanResult(
+      videos: videos,
+      truncated: truncated,
+      failedDirectories: failedDirectories,
+      truncationReason: truncationReason,
+    );
   }
 
   static String normalizePath(String path) => path.replaceAll('\\', '/');

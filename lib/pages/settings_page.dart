@@ -566,7 +566,10 @@ class _SettingsPageState extends State<SettingsPage>
 
   Widget _buildScraper() {
     return AnimatedBuilder(
-      animation: MediaLibrary.instance,
+      animation: Listenable.merge([
+        MediaLibrary.instance,
+        MediaLibrary.instance.scrapeProgressNotifier,
+      ]),
       builder: (context, _) {
         final library = MediaLibrary.instance;
         final missing = library.unscrapedItems().length;
@@ -1197,6 +1200,53 @@ class _SettingsPageState extends State<SettingsPage>
               style: TextStyle(color: context.colors.muted, fontSize: 13),
             ),
             const SizedBox(height: 18),
+            if (library.legacyMigrationWarning != null) ...[
+              Container(
+                key: const ValueKey('legacy-migration-warning'),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: context.colors.danger.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: context.colors.danger.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.warning_amber_rounded,
+                      size: 18,
+                      color: context.colors.danger,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        library.legacyMigrationWarning!,
+                        style: TextStyle(
+                          color: context.colors.danger,
+                          fontSize: 12.5,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      key: const ValueKey('retry-legacy-migration'),
+                      onPressed: () async {
+                        await library.retryLegacyMigration();
+                        if (!context.mounted) return;
+                        _showMessage(
+                          library.legacyMigrationWarning == null
+                              ? '旧版数据迁移已完成'
+                              : '重试仍未完成，请查看提示',
+                        );
+                      },
+                      child: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+            ],
             if (library.scanStatus == ScanStatus.scanning)
               Container(
                 padding: const EdgeInsets.all(14),
@@ -1213,11 +1263,14 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: Text(
-                        library.scanProgress,
-                        style: TextStyle(
-                          color: context.colors.primary,
-                          fontSize: 13,
+                      child: ValueListenableBuilder<String>(
+                        valueListenable: library.scanProgressNotifier,
+                        builder: (context, message, _) => Text(
+                          message,
+                          style: TextStyle(
+                            color: context.colors.primary,
+                            fontSize: 13,
+                          ),
                         ),
                       ),
                     ),
@@ -1231,6 +1284,7 @@ class _SettingsPageState extends State<SettingsPage>
                 source: source,
                 busy: library.scanStatus == ScanStatus.scanning,
                 error: library.errorOf(source.id),
+                outcome: library.outcomeOf(source.id),
                 videoCount: _countVideos(source.id),
                 onEdit: () => _editSource(existing: source),
                 onSync: () => _scanSource(source),
@@ -1980,6 +2034,7 @@ class _MediaSourceCard extends StatelessWidget {
     required this.source,
     required this.busy,
     required this.error,
+    this.outcome,
     required this.videoCount,
     required this.onEdit,
     required this.onSync,
@@ -1991,6 +2046,7 @@ class _MediaSourceCard extends StatelessWidget {
   final MediaSource source;
   final bool busy;
   final String? error;
+  final ScanOutcome? outcome;
   final int videoCount;
   final VoidCallback onEdit;
   final VoidCallback onSync;
@@ -2069,14 +2125,30 @@ class _MediaSourceCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 5),
                 if (error != null)
-                  Text(
-                    error!,
-                    style: TextStyle(
-                      fontSize: 12,
-                      color: context.colors.danger,
-                    ),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Text(
+                          error!,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: context.colors.danger,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        key: const ValueKey('retry-source-sync'),
+                        onPressed: busy ? null : onSync,
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(44, 28),
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                        ),
+                        child: const Text('重试', style: TextStyle(fontSize: 12)),
+                      ),
+                    ],
                   )
-                else
+                else ...[
                   Row(
                     children: [
                       Icon(
@@ -2098,6 +2170,37 @@ class _MediaSourceCard extends StatelessWidget {
                       ),
                     ],
                   ),
+                  if (outcome?.status == ScanOutcomeStatus.partial) ...[
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            outcome!.message.isEmpty
+                                ? '部分完成：失败目录 ${outcome!.failedDirectories.length} 个，保留 ${outcome!.preserved} 个条目'
+                                : outcome!.message,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.orange.shade700,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const ValueKey('retry-partial-sync'),
+                          onPressed: busy ? null : onSync,
+                          style: TextButton.styleFrom(
+                            minimumSize: const Size(44, 28),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          child: const Text(
+                            '重试',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
@@ -2417,6 +2520,7 @@ class _MediaSourceDialogState extends State<MediaSourceDialog> {
       directory: isLocal || directory.isEmpty ? '/' : directory,
       connected: existing?.connected ?? false,
       lastSync: existing?.lastSync ?? '尚未同步',
+      enabled: existing?.enabled ?? true,
     );
   }
 

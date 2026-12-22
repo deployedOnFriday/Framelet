@@ -20,6 +20,7 @@ import '../services/media_library.dart';
 import '../services/playback_history.dart';
 import '../services/playback_preferences.dart';
 import '../services/player_host.dart';
+import '../services/playback_session.dart';
 import '../services/screen_control_service.dart';
 import '../services/skip_marks.dart';
 import '../services/skip_marks_service.dart';
@@ -118,7 +119,13 @@ class _PlayerPageState extends State<PlayerPage> {
   /// 常驻播放器会保留上一段视频的状态。新文件真正 open 完成前，
   /// 忽略 position/duration/completed 等旧事件，避免把上一集当成当前集。
   bool _acceptStreamEvents = false;
-  int _openGeneration = 0;
+  final PlaybackSessionTracker _sessions = PlaybackSessionTracker();
+
+  /// 弹幕请求序号：同一会话内也丢弃过期请求，旧请求不清理新请求的加载状态。
+  int _danmakuRequestGeneration = 0;
+
+  /// 字幕手动选择优先级守卫：同一集内手动选择优先于尚未返回的自动恢复。
+  final SubtitleRestoreGuard _subtitleGuard = SubtitleRestoreGuard();
 
   /// 当前这集的续播位置：切集后按各集自己的历史进度回跳。
   /// 旧版用 widget.startPosition，切到下一集也会被第一集的进度带偏。
@@ -213,8 +220,8 @@ class _PlayerPageState extends State<PlayerPage> {
   final FocusNode _tvPlayFocus = FocusNode(debugLabel: 'tv-play');
   double? _tvScrubSeconds;
 
-  /// 自动连播进行中，防止 completed 重复触发。
-  bool _advancing = false;
+  /// 自动连播守卫：completed 重复触发时只前进一集。
+  final AdvanceOnceGuard _advanceGuard = AdvanceOnceGuard();
 
   /// 手机端全屏（横屏 + 隐藏系统栏），退出播放页时要恢复。
   bool _mobileFullscreen = false;
@@ -308,7 +315,8 @@ class _PlayerPageState extends State<PlayerPage> {
     });
     _errorSub = _player.stream.error.listen((error) {
       _debugLog('mpv error: $error');
-      if (mounted && _errorMessage == null) {
+      if (!mounted || !_acceptStreamEvents) return;
+      if (_errorMessage == null) {
         setState(() => _errorMessage = error);
       }
     });
@@ -316,17 +324,30 @@ class _PlayerPageState extends State<PlayerPage> {
     _completedSub = _player.stream.completed.listen((completed) async {
       if (!_acceptStreamEvents ||
           !completed ||
-          _advancing ||
+          _advanceGuard.busy ||
           _durationSec <= 0) {
         return;
       }
-      await _recordProgress(finished: true);
+      final eventSession = _sessions.active;
+      final eventVideo = _current;
+      final eventDuration = _durationSec;
+      await _recordProgress(
+        finished: true,
+        video: eventVideo,
+        durationSec: eventDuration,
+      );
+      // 等待存档期间若已切集/退出，旧事件不能再推进播放列表。
+      if (!mounted ||
+          !_sessions.isCurrent(eventSession) ||
+          eventVideo.path != _current.path) {
+        return;
+      }
       if (_hasNext && PlaybackPreferences.instance.autoPlayNext) {
-        _advancing = true;
+        if (!_advanceGuard.tryBegin()) return;
         try {
           await _switchTo(_playlist[_currentIndex + 1], osd: '即将播放下一集');
         } finally {
-          _advancing = false;
+          _advanceGuard.end();
         }
       } else if (_hasNext) {
         _showOsd('本集播完（自动连播已关闭）');
@@ -472,6 +493,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   void dispose() {
+    _sessions.cancelAll();
     _restoreMobileFullscreen();
     _recordProgress();
     _danmakuClock.dispose();
@@ -528,6 +550,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 读取片头片尾：手动标记按「部」保存，其次是在线识别（按集缓存）。
   Future<void> _loadSkipMarks() async {
+    final owner = _sessions.active;
     final video = _current;
     final autoKey = SkipMarksService.cacheKeyFor(video);
     var auto = autoKey.isEmpty
@@ -545,9 +568,13 @@ class _PlayerPageState extends State<PlayerPage> {
         _debugLog('片头片尾在线识别失败: ${SkipMarksService.lastError}');
       }
     }
-    if (!mounted || video.path != _current.path) return;
+    if (!mounted || !_sessions.isCurrent(owner) || video.path != _current.path) {
+      return;
+    }
     final result = await SkipMarksStore.instance.resolve(video, auto: auto);
-    if (!mounted || video.path != _current.path) return;
+    if (!mounted || !_sessions.isCurrent(owner) || video.path != _current.path) {
+      return;
+    }
     setState(() {
       _skipMarks = result.marks;
       _skipSource = result.source;
@@ -881,10 +908,20 @@ class _PlayerPageState extends State<PlayerPage> {
     return null;
   }
 
-  /// 切换到另一集：存档当前进度，重置状态并重新打开。
+  /// 切换到另一集：立即生成新会话，存档当前进度，重置状态并重新打开。
   Future<void> _switchTo(ScannedVideo video, {String? osd}) async {
-    if (video.path == _current.path) return;
-    await _recordProgress();
+    final previous = _current;
+    final previousPosition = _positionSec;
+    final previousDuration = _durationSec;
+    // 发起新播放操作时立即递增会话序号，旧字幕/弹幕/探测请求马上失效。
+    final session = _sessions.begin(video);
+    _danmakuRequestGeneration++;
+    await _recordProgress(
+      video: previous,
+      positionSec: previousPosition,
+      durationSec: previousDuration,
+    );
+    if (!mounted || !_sessions.isCurrent(session)) return;
     _cancelOutroCountdown();
     _acceptStreamEvents = false;
     _resumeSeekTimer?.cancel();
@@ -905,6 +942,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _danmakuEpisodeKey = null;
       _danmakuEnabled = false;
       _danmakuEmptyHintVisible = false;
+      _loadingDanmaku = false;
+      _loadingSubtitles = false;
+      _subtitleFiles = const [];
+      _activeSubtitlePath = null;
       _introSkipped = false;
       _outroSkipped = false;
       _skipSeeking = false;
@@ -919,11 +960,13 @@ class _PlayerPageState extends State<PlayerPage> {
     unawaited(_loadSkipMarks());
     if (osd != null) _showOsd(osd);
     _debugLog('切换剧集: ${video.title}');
-    await _open();
+    await _open(session: session);
   }
 
-  Future<void> _open({bool initial = false}) async {
-    final generation = ++_openGeneration;
+  Future<void> _open({bool initial = false, PlaybackSession? session}) async {
+    // 初始打开或重试没有预先生成会话时，在第一个 await 之前生成新会话。
+    final active = session ?? _sessions.begin(_current);
+    if (!_sessions.isCurrent(active)) return;
     _acceptStreamEvents = false;
     _resumeSeekTimer?.cancel();
     _resumeSeekTarget = null;
@@ -941,10 +984,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _resumeSeekTarget = resumeStart.inMilliseconds / 1000;
     }
     final library = MediaLibrary.instance;
-    final source = library.sourceById(_current.sourceId);
-    final password = library.passwordOf(_current.sourceId);
+    final video = _current;
+    final source = library.sourceById(video.sourceId);
+    final password = library.passwordOf(video.sourceId);
     if (source == null || (source.requiresPassword && password == null)) {
-      if (mounted) {
+      if (mounted && _sessions.isCurrent(active)) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(const SnackBar(content: Text('媒体源或密码不存在，请到设置里重新同步')));
@@ -953,111 +997,132 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final authPassword = password ?? '';
-    var mediaUrl = Uri.file(_current.path).toString();
-    final headers = <String, String>{};
-    if (source.isJellyfin) {
-      final target = await JellyfinService.playUrl(
-        source,
-        authPassword,
-        _current.path,
-      );
-      if (!mounted || generation != _openGeneration) return;
-      mediaUrl = target.url.toString();
-    } else if (source.isSmb) {
-      // UNC 路径交给系统和 mpv，不需要 HTTP 头。
-      mediaUrl = _current.path.replaceAll('/', r'\');
-    } else if (!source.isLocal) {
-      final playTarget = await WebDavService.resolvePlayUrl(
-        source,
-        _current.path,
-      );
-      if (!mounted || generation != _openGeneration) return;
-      mediaUrl = playTarget.url.toString();
-      final auth = WebDavService.authHeader(source.username, authPassword);
-      _probe(playTarget.url, auth);
-      headers['Authorization'] = auth;
-      if (playTarget.hostHeader != null) {
-        headers['Host'] = playTarget.hostHeader!;
-      }
-    }
-    _debugLog('播放地址: $mediaUrl');
-    _debugLog('源文件路径: ${_current.path}');
-
-    // 关键：libmpv 会读取系统环境变量 http_proxy/https_proxy 走代理，
-    // 而本机 1501 代理不放行媒体服务器——必须显式禁用。
-    final platform = _player.platform;
-    if (platform is NativePlayer) {
-      try {
-        await platform.setProperty('http-proxy', '');
-      } catch (error) {
-        _debugLog('禁用 mpv 代理失败: $error');
-      }
-      // 硬件解码开关：关闭时走软解（设置 → 播放）
-      try {
-        await platform.setProperty(
-          'hwdec',
-          PlaybackPreferences.instance.hardwareDecode ? 'auto-safe' : 'no',
+    try {
+      var mediaUrl = Uri.file(video.path).toString();
+      final headers = <String, String>{};
+      if (source.isJellyfin) {
+        final target = await JellyfinService.playUrl(
+          source,
+          authPassword,
+          video.path,
         );
-      } catch (error) {
-        _debugLog('设置硬件解码失败: $error');
-      }
-      // 网络流内存预读：标准给足日常缓冲，弱网再放大前向/后向缓存，
-      // 用更多内存换更长的抗卡顿时长。改动下次打开生效。
-      final prefs = PlaybackPreferences.instance;
-      final (
-        cacheMb,
-        backCacheMb,
-        readaheadSecs,
-      ) = switch (prefs.networkCacheMode) {
-        NetworkCacheMode.standard => (512, 128, 180),
-        NetworkCacheMode.weak => (1024, 256, 600),
-        NetworkCacheMode.custom => (
-          prefs.customCacheMb,
-          prefs.customBackCacheMb,
-          prefs.customReadaheadSecs,
-        ),
-      };
-      final cacheProperties = <String, String>{
-        'demuxer-max-bytes': '${cacheMb * 1024 * 1024}',
-        'demuxer-max-back-bytes': '${backCacheMb * 1024 * 1024}',
-        'demuxer-readahead-secs': '$readaheadSecs',
-      };
-      for (final property in cacheProperties.entries) {
-        try {
-          await platform.setProperty(property.key, property.value);
-        } catch (error) {
-          _debugLog('设置 ${property.key} 失败: $error');
+        if (!mounted || !_sessions.isCurrent(active)) return;
+        mediaUrl = target.url.toString();
+      } else if (source.isSmb) {
+        // UNC 路径交给系统和 mpv，不需要 HTTP 头。
+        mediaUrl = video.path.replaceAll('/', r'\');
+      } else if (!source.isLocal) {
+        final playTarget = await WebDavService.resolvePlayUrl(
+          source,
+          video.path,
+        );
+        if (!mounted || !_sessions.isCurrent(active)) return;
+        mediaUrl = playTarget.url.toString();
+        final auth = WebDavService.authHeader(source.username, authPassword);
+        _probe(playTarget.url, auth, session: active);
+        headers['Authorization'] = auth;
+        if (playTarget.hostHeader != null) {
+          headers['Host'] = playTarget.hostHeader!;
         }
       }
-    }
+      if (!_sessions.isCurrent(active)) return;
+      _debugLog('播放地址: $mediaUrl');
+      _debugLog('源文件路径: ${video.path}');
 
-    try {
+      // 关键：libmpv 会读取系统环境变量 http_proxy/https_proxy 走代理，
+      // 而本机 1501 代理不放行媒体服务器——必须显式禁用。
+      final platform = _player.platform;
+      if (platform is NativePlayer) {
+        try {
+          await platform.setProperty('http-proxy', '');
+        } catch (error) {
+          _debugLog('禁用 mpv 代理失败: $error');
+        }
+        if (!_sessions.isCurrent(active)) return;
+        // 硬件解码开关：关闭时走软解（设置 → 播放）
+        try {
+          await platform.setProperty(
+            'hwdec',
+            PlaybackPreferences.instance.hardwareDecode ? 'auto-safe' : 'no',
+          );
+        } catch (error) {
+          _debugLog('设置硬件解码失败: $error');
+        }
+        // 网络流内存预读：标准给足日常缓冲，弱网再放大前向/后向缓存，
+        // 用更多内存换更长的抗卡顿时长。改动下次打开生效。
+        final prefs = PlaybackPreferences.instance;
+        final (
+          cacheMb,
+          backCacheMb,
+          readaheadSecs,
+        ) = switch (prefs.networkCacheMode) {
+          NetworkCacheMode.standard => (512, 128, 180),
+          NetworkCacheMode.weak => (1024, 256, 600),
+          NetworkCacheMode.custom => (
+            prefs.customCacheMb,
+            prefs.customBackCacheMb,
+            prefs.customReadaheadSecs,
+          ),
+        };
+        final cacheProperties = <String, String>{
+          'demuxer-max-bytes': '${cacheMb * 1024 * 1024}',
+          'demuxer-max-back-bytes': '${backCacheMb * 1024 * 1024}',
+          'demuxer-readahead-secs': '$readaheadSecs',
+        };
+        for (final property in cacheProperties.entries) {
+          if (!_sessions.isCurrent(active)) return;
+          try {
+            await platform.setProperty(property.key, property.value);
+          } catch (error) {
+            _debugLog('设置 ${property.key} 失败: $error');
+          }
+        }
+      }
+
+      if (!_sessions.isCurrent(active)) return;
       await _player.open(
         Media(mediaUrl, httpHeaders: headers, start: resumeStart),
       );
-      if (!mounted || generation != _openGeneration) return;
+      if (!mounted || !_sessions.isCurrent(active)) return;
       _acceptStreamEvents = true;
       final duration = _player.state.duration;
       if (duration > Duration.zero) _handleDuration(duration);
       if (_usesSystemVolume) await _player.setVolume(100);
+      if (!_sessions.isCurrent(active)) return;
       await _applySpeed(_speed.value, showOsd: false);
+      if (!_sessions.isCurrent(active)) return;
       _debugLog('open() 调用完成');
-      unawaited(_loadSubtitleFiles(source, authPassword));
+      unawaited(
+        _loadSubtitleFiles(source, authPassword, session: active),
+      );
       // 自动加载弹幕（设置 → 播放），需先配置弹幕服务
       if ((PlaybackPreferences.instance.autoLoadDanmaku || _danmakuWanted) &&
           DanmakuService.configured) {
-        unawaited(_loadDanmaku(silent: !initial));
+        unawaited(_loadDanmaku(silent: !initial, session: active));
       }
     } catch (error) {
-      if (generation == _openGeneration) _acceptStreamEvents = false;
+      if (_sessions.isCurrent(active)) _acceptStreamEvents = false;
       _debugLog('open() 异常: $error');
-      if (mounted && generation == _openGeneration) {
+      if (mounted && _sessions.isCurrent(active)) {
         setState(() {
           _mediaReady = false;
-          _errorMessage = MediaLibrary.describeError(error);
+          _errorMessage = error is JellyfinException
+              ? error.message
+              : MediaLibrary.describeError(error);
         });
       }
     }
+  }
+
+  /// 打开失败后的重试：仍是同一集也生成新会话，允许远端地址重新解析。
+  void _retryOpen() {
+    if (!mounted) return;
+    setState(() {
+      _errorMessage = null;
+      _probeResult = null;
+      _mediaReady = false;
+    });
+    unawaited(_open());
   }
 
   /// 续播起点（已按设置回退），无有效进度时返回 null。
@@ -1069,39 +1134,55 @@ class _PlayerPageState extends State<PlayerPage> {
     return Duration(milliseconds: (start * 1000).round());
   }
 
-  Future<void> _loadSubtitleFiles(MediaSource source, String password) async {
-    if (mounted) {
-      setState(() {
-        _subtitleFiles = const [];
-        _activeSubtitlePath = null;
-        _loadingSubtitles = true;
-        _subtitleDiscoveryDone = false;
-      });
-    }
-    final videoPath = _current.path;
+  Future<void> _loadSubtitleFiles(
+    MediaSource source,
+    String password, {
+    required PlaybackSession session,
+  }) async {
+    if (!mounted || !_sessions.isCurrent(session)) return;
+    setState(() {
+      _subtitleFiles = const [];
+      _activeSubtitlePath = null;
+      _loadingSubtitles = true;
+      _subtitleDiscoveryDone = false;
+    });
+    final videoPath = session.path;
     final files = await SubtitleService.discover(source, videoPath, password);
-    if (!mounted || videoPath != _current.path) return;
+    // 旧会话的发现结果直接丢弃，且不能清掉新会话的加载标记。
+    if (!mounted || !_sessions.isCurrent(session)) return;
     setState(() {
       _subtitleFiles = files;
       _loadingSubtitles = false;
       _subtitleDiscoveryDone = true;
     });
     // 外挂字幕发现完再套用记忆：内嵌轨可能先到，外挂字幕要等这一步。
-    unawaited(_restoreSubtitleChoice());
+    unawaited(_restoreSubtitleChoice(session: session));
   }
 
   /// 套用「这部作品上次选的字幕」到当前集。
   ///
   /// 每集只套用一次（`_subtitleRestored`），用户手动改选后不会被
-  /// 随后的轨道事件覆盖。
-  Future<void> _restoreSubtitleChoice() async {
+  /// 随后的轨道事件覆盖；所有等待点后都校验会话与手动选择版本。
+  Future<void> _restoreSubtitleChoice({PlaybackSession? session}) async {
     if (!_acceptStreamEvents) return;
-    final videoPath = _current.path;
+    final owner = session ?? _sessions.active;
+    if (owner == null || !_sessions.isCurrent(owner)) return;
+    final video = _current;
+    final videoPath = video.path;
     if (_subtitleRestored) return;
+    final choiceGeneration = _subtitleGuard.snapshot();
+    bool stillValid() =>
+        mounted &&
+        _acceptStreamEvents &&
+        _sessions.isCurrent(owner) &&
+        owner.path == videoPath &&
+        _current.path == videoPath &&
+        !_subtitleRestored &&
+        _subtitleGuard.manualGeneration == choiceGeneration;
 
-    final choice = await SubtitlePreferences.instance.choiceFor(_current);
-    // 读存储是异步的：期间用户可能已经手动选过，不能再用记忆覆盖。
-    if (_subtitleRestored || !mounted || videoPath != _current.path) return;
+    final choice = await SubtitlePreferences.instance.choiceFor(video);
+    // 读存储是异步的：期间用户可能已经手动选过或切集，不能再用记忆覆盖。
+    if (!stillValid()) return;
     if (choice == null) {
       _subtitleRestored = true;
       return;
@@ -1109,7 +1190,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     if (choice.isOff) {
       await _player.setSubtitleTrack(SubtitleTrack.no());
-      if (!mounted || videoPath != _current.path) return;
+      if (!stillValid()) return;
       _subtitleRestored = true;
       setState(() => _activeSubtitlePath = null);
       _debugLog('字幕记忆: 关闭');
@@ -1127,9 +1208,11 @@ class _PlayerPageState extends State<PlayerPage> {
         return;
       }
       final track = tracks[index];
-      await _player.setSubtitleTrack(track);
-      if (!mounted || videoPath != _current.path) return;
+      if (!stillValid()) return;
       _subtitleRestored = true;
+      await _player.setSubtitleTrack(track);
+      if (!mounted || !_sessions.isCurrent(owner)) return;
+      if (_subtitleGuard.manualGeneration != choiceGeneration) return;
       setState(() => _activeSubtitlePath = null);
       _debugLog('字幕记忆: ${track.id} ${track.title}');
       // 换集自动沿用不提示：每集弹一次「字幕：xxx」只是噪音。
@@ -1149,27 +1232,44 @@ class _PlayerPageState extends State<PlayerPage> {
         _debugLog('字幕记忆: 本集没有对应的外挂字幕');
         return;
       }
+      if (!stillValid()) return;
       _subtitleRestored = true;
-      await _applyExternalSubtitle(subtitle, remember: false);
+      await _applyExternalSubtitle(
+        subtitle,
+        remember: false,
+        session: owner,
+        expectedChoiceGeneration: choiceGeneration,
+      );
     }
   }
 
   Future<void> _applyExternalSubtitle(
     SubtitleFile subtitle, {
     bool remember = true,
+    PlaybackSession? session,
+    int? expectedChoiceGeneration,
   }) async {
-    final source = MediaLibrary.instance.sourceById(_current.sourceId);
+    final owner = session ?? _sessions.active;
+    if (owner == null || !_sessions.isCurrent(owner)) return;
+    final video = _current;
+    final source = MediaLibrary.instance.sourceById(video.sourceId);
     if (source == null) return;
     // remember=false 表示「换集自动沿用」：不弹提示，避免每集打扰。
     if (remember) _showOsd('正在加载字幕…');
     final path = await SubtitleService.materialize(
       subtitle: subtitle,
       source: source,
-      password: MediaLibrary.instance.passwordOf(_current.sourceId) ?? '',
+      password: MediaLibrary.instance.passwordOf(video.sourceId) ?? '',
     );
-    if (!mounted) return;
+    bool stillValid() =>
+        mounted &&
+        _sessions.isCurrent(owner) &&
+        _current.path == video.path &&
+        (expectedChoiceGeneration == null ||
+            _subtitleGuard.manualGeneration == expectedChoiceGeneration);
+    if (!stillValid()) return;
     if (path == null) {
-      _showOsd('字幕加载失败');
+      if (remember) _showOsd('字幕加载失败');
       return;
     }
     await _player.setSubtitleTrack(
@@ -1179,12 +1279,12 @@ class _PlayerPageState extends State<PlayerPage> {
         language: subtitle.language,
       ),
     );
-    if (!mounted) return;
+    if (!stillValid()) return;
     setState(() => _activeSubtitlePath = subtitle.path);
     if (remember) {
       unawaited(
         SubtitlePreferences.instance.save(
-          _current,
+          video,
           SubtitleChoice.external(
             path: subtitle.path,
             language: subtitle.language,
@@ -1201,15 +1301,22 @@ class _PlayerPageState extends State<PlayerPage> {
       label: '字幕文件',
       extensions: ['srt', 'ass', 'ssa', 'vtt', 'sub'],
     );
+    final owner = _sessions.active;
     final selected = await openFile(acceptedTypeGroups: const [type]);
     if (selected == null || !mounted) return;
+    // 文件选择对话框等待期间可能已切集：旧字幕不能套到新一集。
+    if (owner == null || !_sessions.isCurrent(owner)) return;
     final subtitle = SubtitleService.fromLocalFile(selected.path);
     setState(() {
       if (!_subtitleFiles.any((item) => item.path == subtitle.path)) {
         _subtitleFiles = [..._subtitleFiles, subtitle];
       }
     });
-    await _applyExternalSubtitle(subtitle);
+    await _applyExternalSubtitle(
+      subtitle,
+      session: owner,
+      expectedChoiceGeneration: _subtitleGuard.manualGeneration,
+    );
     _refocus();
   }
 
@@ -1249,11 +1356,20 @@ class _PlayerPageState extends State<PlayerPage> {
     String? candidateKey,
     bool searchAgain = false,
     bool silent = false,
+    PlaybackSession? session,
   }) async {
-    if (_loadingDanmaku) {
-      _debugLog('弹幕加载中，忽略重复请求');
-      return;
-    }
+    final owner = session ?? _sessions.active;
+    if (owner == null || !_sessions.isCurrent(owner)) return;
+    // 每次请求独立编号：切集后新请求不会被旧的忙碌标记挡掉，
+    // 旧请求结束也不会清掉新请求的加载状态。
+    final requestId = ++_danmakuRequestGeneration;
+    final video = _current;
+    bool isActive() =>
+        mounted &&
+        _sessions.isCurrent(owner) &&
+        requestId == _danmakuRequestGeneration &&
+        video.path == owner.path;
+    if (!isActive()) return;
     setState(() => _loadingDanmaku = true);
     // 切集后自动加载不弹提示；用户点按钮/换源仍要有反馈。
     final quiet = silent;
@@ -1262,6 +1378,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _debugLog('静默提示: $message');
         return;
       }
+      if (!isActive()) return;
       _showOsd(
         message,
         duration: duration ?? const Duration(milliseconds: 1800),
@@ -1274,11 +1391,11 @@ class _PlayerPageState extends State<PlayerPage> {
       var query = '';
       var episodeNumber = 1;
       if (searchAgain || candidates.isEmpty || candidateKey == null) {
-        final aggregated = MediaLibrary.instance.resolveAggregated(_current);
+        final aggregated = MediaLibrary.instance.resolveAggregated(video);
         query = MediaLibrary.normalizeSeriesTitle(
           MediaLibrary.officialTitleOf(aggregated) ?? aggregated.title,
         );
-        episodeNumber = MediaLibrary.episodeNumberOfVideo(_current) ?? 1;
+        episodeNumber = MediaLibrary.episodeNumberOfVideo(video) ?? 1;
         final alternates = _danmakuAlternates(query, episodeNumber);
         final alternatesLabel = alternates
             .map((item) => '${item.anime}#${item.episode}')
@@ -1294,7 +1411,7 @@ class _PlayerPageState extends State<PlayerPage> {
           alternates: alternates,
         );
         _debugLog('弹幕搜索完成: ${candidates.length} 个源');
-        if (!mounted) return;
+        if (!isActive()) return;
         if (candidates.isEmpty) {
           notify(
             '没有找到「$query」第 $episodeNumber 集的弹幕',
@@ -1316,7 +1433,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
       final comments = await DanmakuService.comments(selected);
       _debugLog('弹幕拉取完成: ${comments.length} 条');
-      if (!mounted) return;
+      if (!isActive()) return;
       comments.sort((a, b) => a.timeSec.compareTo(b.timeSec));
       if (comments.isNotEmpty) {
         _debugLog(
@@ -1326,6 +1443,7 @@ class _PlayerPageState extends State<PlayerPage> {
         );
       }
       final lastCommentSec = comments.isEmpty ? 0.0 : comments.last.timeSec;
+      if (!isActive()) return;
       setState(() {
         _danmakuComments = comments;
         _danmakuEpisodeKey = selected.key;
@@ -1350,16 +1468,17 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } on DanmakuException catch (error) {
       _debugLog('弹幕加载失败: ${error.message}');
-      if (mounted) {
+      if (isActive()) {
         notify(error.message, duration: const Duration(seconds: 4));
       }
     } catch (error) {
       _debugLog('弹幕加载异常: $error');
-      if (mounted) {
+      if (isActive()) {
         notify('弹幕加载失败：$error', duration: const Duration(seconds: 4));
       }
     } finally {
-      if (mounted) setState(() => _loadingDanmaku = false);
+      // 只有仍属于当前会话且仍是最新请求时才清理自己的加载标记。
+      if (isActive()) setState(() => _loadingDanmaku = false);
     }
   }
 
@@ -1416,7 +1535,13 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   /// 播放前探测文件地址：把 HTTP 状态码显示在错误卡片上，便于排查。
-  Future<void> _probe(Uri url, String auth) async {
+  Future<void> _probe(
+    Uri url,
+    String auth, {
+    PlaybackSession? session,
+  }) async {
+    final owner = session ?? _sessions.active;
+    bool isActive() => mounted && _sessions.isCurrent(owner);
     try {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 6);
@@ -1433,7 +1558,7 @@ class _PlayerPageState extends State<PlayerPage> {
           '${length >= 0 ? ' · 大小 ${length ~/ 1024} KB' : ''}'
           '${response.headers.value('content-type') != null ? ' · ${response.headers.value('content-type')}' : ''}';
       _debugLog('自检: $detail');
-      if (mounted) {
+      if (isActive()) {
         setState(() => _probeResult = detail);
       }
       // 只关心响应头，绝不把整个视频流读进内存。
@@ -1444,12 +1569,12 @@ class _PlayerPageState extends State<PlayerPage> {
       client.close(force: true);
     } on TimeoutException {
       _debugLog('自检超时: $url');
-      if (mounted) {
+      if (isActive()) {
         setState(() => _probeResult = '超时（服务器无响应）· $url');
       }
     } catch (error) {
       _debugLog('自检失败: $error');
-      if (mounted) {
+      if (isActive()) {
         setState(() => _probeResult = '${error.runtimeType}: $error');
       }
     }
@@ -1459,19 +1584,29 @@ class _PlayerPageState extends State<PlayerPage> {
   // 进度记录
   // ---------------------------------------------------------------------------
 
-  Future<void> _recordProgress({bool finished = false}) async {
-    if (_durationSec <= 0) return;
-    final position = finished ? _durationSec : _positionSec;
+  Future<void> _recordProgress({
+    bool finished = false,
+    ScannedVideo? video,
+    double? positionSec,
+    double? durationSec,
+  }) async {
+    final targetVideo = video ?? _current;
+    final duration = durationSec ?? _durationSec;
+    if (duration <= 0) return;
+    final currentPosition = positionSec ?? _positionSec;
+    final position = finished ? duration : currentPosition;
     if (!finished && position <= 1) return;
-    _lastSavedSec = position;
+    if (video == null || video.path == _current.path) {
+      _lastSavedSec = position;
+    }
     await PlaybackHistory.instance.record(
       HistoryEntry(
-        sourceId: _current.sourceId,
-        path: _current.path,
-        title: _current.title,
-        kind: _current.kind,
+        sourceId: targetVideo.sourceId,
+        path: targetVideo.path,
+        title: targetVideo.title,
+        kind: targetVideo.kind,
         positionSec: position,
-        durationSec: _durationSec,
+        durationSec: duration,
         updatedAtMs: DateTime.now().millisecondsSinceEpoch,
       ),
     );
@@ -2392,13 +2527,19 @@ class _PlayerPageState extends State<PlayerPage> {
     String value,
     List<SubtitleTrack> tracks,
   ) async {
-    // 用户在本集做了显式选择：后续轨道事件不应再用「记忆」回写。
+    // 用户在本集做了显式选择：后续轨道事件与尚未返回的自动恢复都失效。
     _subtitleRestored = true;
+    _subtitleGuard.markManual();
+    final owner = _sessions.active;
+    final video = _current;
+    bool stillValid() =>
+        mounted && _sessions.isCurrent(owner) && _current.path == video.path;
     if (value == 'no') {
       await _player.setSubtitleTrack(SubtitleTrack.no());
-      if (mounted) setState(() => _activeSubtitlePath = null);
+      if (!stillValid()) return;
+      setState(() => _activeSubtitlePath = null);
       unawaited(
-        SubtitlePreferences.instance.save(_current, const SubtitleChoice.off()),
+        SubtitlePreferences.instance.save(video, const SubtitleChoice.off()),
       );
       _debugLog('字幕切换: 关闭');
       _showOsd('字幕已关闭');
@@ -2406,9 +2547,10 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (value == 'auto') {
       await _player.setSubtitleTrack(SubtitleTrack.auto());
-      if (mounted) setState(() => _activeSubtitlePath = null);
+      if (!stillValid()) return;
+      setState(() => _activeSubtitlePath = null);
       // 「自动」= 恢复默认，清掉这部作品的记忆，免得下次又被拽回来。
-      unawaited(SubtitlePreferences.instance.clear(_current));
+      unawaited(SubtitlePreferences.instance.clear(video));
       _debugLog('字幕切换: 自动');
       _showOsd('字幕：自动');
       return;
@@ -2420,17 +2562,24 @@ class _PlayerPageState extends State<PlayerPage> {
     if (value.startsWith('external:')) {
       final path = value.substring('external:'.length);
       final subtitle = _subtitleFiles.where((item) => item.path == path);
-      if (subtitle.isNotEmpty) await _applyExternalSubtitle(subtitle.first);
+      if (subtitle.isNotEmpty) {
+        await _applyExternalSubtitle(
+          subtitle.first,
+          session: owner,
+          expectedChoiceGeneration: _subtitleGuard.manualGeneration,
+        );
+      }
       return;
     }
     if (value.startsWith('track:')) {
       final id = value.substring('track:'.length);
       final track = tracks.firstWhere((t) => t.id == id);
       await _player.setSubtitleTrack(track);
-      if (mounted) setState(() => _activeSubtitlePath = null);
+      if (!stillValid()) return;
+      setState(() => _activeSubtitlePath = null);
       unawaited(
         SubtitlePreferences.instance.save(
-          _current,
+          video,
           SubtitleChoice.track(
             id: track.id,
             language: track.language,
@@ -3302,6 +3451,13 @@ class _PlayerPageState extends State<PlayerPage> {
                               color: Colors.white38,
                               fontSize: 12,
                             ),
+                          ),
+                          const SizedBox(height: 16),
+                          FilledButton.icon(
+                            key: const ValueKey('player-retry-open'),
+                            onPressed: _retryOpen,
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                            label: const Text('重试'),
                           ),
                         ],
                       ),

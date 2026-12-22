@@ -54,10 +54,12 @@ android {
 
     buildTypes {
         release {
+            // 正式包只允许使用配置好的 release keystore；缺失时保持未签名，
+            // 由发布工作流拒绝产出/上传（调试签名仅供 debug 构建与手动测试）。
             signingConfig = if (canSignRelease) {
                 signingConfigs.getByName("release")
             } else {
-                signingConfigs.getByName("debug")
+                null
             }
         }
     }

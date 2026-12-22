@@ -1089,4 +1089,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining(videos.first.path), findsOneWidget);
   });
+
+  testWidgets('T11：修改海报后内容通知刷新首页卡片', (tester) async {
+    await _pumpAppWithLibrary(tester);
+    final library = MediaLibrary.instance;
+    final video = library.findVideo('local', 'D:/Media/风之谷/风之谷.mkv')!;
+    final snapshot = library.snapshotOf(video);
+    final written = await library.commitScrapeUpdatesForTest('local', {
+      video.path: (item) => item.copyWith(posterPath: '/posters/new_风之谷.jpg'),
+    }, {video.path: snapshot});
+    expect(written, 1);
+    await tester.pump();
+    final cards = tester.widgetList<PosterCard>(find.byType(PosterCard));
+    expect(
+      cards.any((card) => card.item.posterPath == '/posters/new_风之谷.jpg'),
+      isTrue,
+    );
+  });
 }

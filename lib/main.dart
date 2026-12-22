@@ -4,23 +4,23 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
-import 'app.dart';
-import 'core/utils/device_profile.dart';
 import 'core/theme/shader_warmup.dart';
 import 'models/media_source.dart';
 import 'services/media_library.dart';
-import 'services/playback_history.dart';
-import 'services/playback_preferences.dart';
-import 'services/theme_controller.dart';
+import 'services/startup_trace.dart';
+import 'widgets/framelet_bootstrap.dart';
 
-void main() async {
+void main() {
+  StartupTrace.instance.start();
+  StartupTrace.instance.mark('main_start');
   // 必须在 ensureInitialized 之前赋值：initInstances 会执行预热，
   // 把高频效果（渐变卡/圆角裁剪/阴影/转场合成）的 shader 编译从
   // 用户操作的瞬间挪到启动 loading 里。
   PaintingBinding.shaderWarmUp = const FrameletShaderWarmUp();
   WidgetsFlutterBinding.ensureInitialized();
+  StartupTrace.instance.mark('binding_ready');
   MediaKit.ensureInitialized();
-  await DeviceProfile.instance.detect();
+  StartupTrace.instance.mark('media_kit_ready');
   // 错误落盘： framework 断言等问题的精确堆栈写入临时目录，便于排障
   FlutterError.onError = (details) {
     try {
@@ -31,12 +31,12 @@ void main() async {
     } catch (_) {}
     FlutterError.presentError(details);
   };
-  await MediaLibrary.instance.load();
-  // 定时增量扫描：间隔在设置页配置（默认 30 分钟，可关闭）。
-  MediaLibrary.instance.startAutoScan();
-  await PlaybackHistory.instance.load();
-  await PlaybackPreferences.instance.load();
-  await ThemeController.instance.load();
+  // 初始化完成、首屏可操作后再启动诊断任务，避免加载中触发自动同步/写库。
+  runApp(FrameletBootstrap(onReady: _startDiagnostics));
+}
+
+/// 环境变量控制的诊断任务（仅在首屏就绪后执行）。
+void _startDiagnostics() {
   // 诊断：FRAMELET_DUMP=1 时导出媒体库结构，便于排查聚合/刮削问题
   if (Platform.environment['FRAMELET_DUMP'] == '1') {
     _dumpLibrary();
@@ -82,7 +82,6 @@ void main() async {
       _dumpLibrary();
     });
   }
-  runApp(const FrameletApp());
 }
 
 void _dumpLibrary() {
