@@ -113,6 +113,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Directory? _previewFramesDir;
   double? _previewFrameInterval;
   int _previewFrameCount = 0;
+  final Set<int> _readyPreviewFrames = <int>{};
   static const _previewMaxFrames = 120;
   static const _previewMinInterval = 8.0;
 
@@ -1777,19 +1778,34 @@ class _PlayerPageState extends State<PlayerPage> {
     return (url: mediaUrl, headers: headers);
   }
 
-  Future<Player?> _ensurePreviewPlayer() async {
-    final existing = _previewPlayer;
-    if (existing != null) return existing;
+  Future<({Player player, VideoController controller})?>
+  _ensurePreviewPlayer() async {
+    final existingPlayer = _previewPlayer;
+    final existingController = _previewController;
+    if (existingPlayer != null && existingController != null) {
+      return (player: existingPlayer, controller: existingController);
+    }
     final player = Player();
-    final controller = VideoController(player);
+    final controller = VideoController(
+      player,
+      configuration: const VideoControllerConfiguration(
+        enableHardwareAcceleration: false,
+        width: 320,
+        height: 180,
+      ),
+    );
     await player.setVolume(0);
     final platform = player.platform;
     if (platform is NativePlayer) {
-      // 和主播放器一样禁用系统代理；预览用软解，避免和主画面抢 GPU。
+      // 和主播放器一样禁用系统代理；预览用软解 + 仅关键帧跳转 + 关闭音轨/字幕，
+      // 既不和主画面抢 GPU，也能显著加快 seek 出帧速度。
       for (final entry in const {
         'http-proxy': '',
         'hwdec': 'no',
-        // 后台抽帧尽量少占资源：单解码线程 + 小缓存。
+        'aid': 'no',
+        'sid': 'no',
+        'hr-seek': 'no',
+        'hr-seek-framedrop': 'yes',
         'vd-lavc-threads': '1',
         'demuxer-max-bytes': '${16 * 1024 * 1024}',
         'demuxer-max-back-bytes': '0',
@@ -1808,9 +1824,82 @@ class _PlayerPageState extends State<PlayerPage> {
       _previewPlayer = player;
       _previewController = controller;
     });
-    // 隐藏的 Video 需要一帧时间挂上纹理，之后 screenshot 才能取到画面。
-    await Future<void>.delayed(const Duration(milliseconds: 120));
-    return player;
+    // 等待隐藏 Video 纹理真正创建完成，避免 vo=libmpv 尚未就绪时就 open/screenshot。
+    await _waitForControllerTexture(controller);
+    if (!mounted) {
+      return null;
+    }
+    return (player: player, controller: controller);
+  }
+
+  Future<void> _waitForControllerTexture(VideoController controller) async {
+    if (controller.id.value != null) return;
+    final completer = Completer<void>();
+    void listener() {
+      if (controller.id.value != null && !completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    controller.id.addListener(listener);
+    try {
+      await completer.future.timeout(const Duration(seconds: 5));
+    } catch (_) {
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    } finally {
+      controller.id.removeListener(listener);
+    }
+  }
+
+  Future<Set<int>> _scanExistingPreviewFrames(Directory dir, int count) async {
+    final ready = <int>{};
+    try {
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.last;
+        if (!name.endsWith('.jpg')) continue;
+        final index = int.tryParse(name.substring(0, name.length - 4));
+        if (index == null || index < 0 || index >= count) continue;
+        try {
+          if (await entity.length() > 0) {
+            ready.add(index);
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return ready;
+  }
+
+  Future<void> _waitForPreviewSeekSettled(
+    Player player,
+    double targetSec,
+    int generation,
+  ) async {
+    final platform = player.platform;
+    // 先留一小段间隔让 mpv 进入 seeking 状态，避免读到 seek 前的 seeking=no。
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    final deadline = DateTime.now().add(const Duration(seconds: 4));
+    while (DateTime.now().isBefore(deadline)) {
+      if (!mounted || generation != _thumbGeneration) return;
+      if (platform is NativePlayer) {
+        try {
+          final seeking = await platform.getProperty('seeking');
+          final pausedForCache = await platform.getProperty('paused-for-cache');
+          if (seeking == 'no' && pausedForCache != 'yes') {
+            break;
+          }
+        } catch (_) {
+          final pos = player.state.position.inMilliseconds / 1000;
+          if ((pos - targetSec).abs() <= 4.0) break;
+        }
+      } else {
+        final pos = player.state.position.inMilliseconds / 1000;
+        if ((pos - targetSec).abs() <= 4.0) break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    // 给纹理一帧提交时间，避免 screenshot 读到旧帧或空帧。
+    await Future<void>.delayed(const Duration(milliseconds: 70));
   }
 
   void _scheduleThumbnailGeneration() {
@@ -1859,6 +1948,11 @@ class _PlayerPageState extends State<PlayerPage> {
       _previewFramesDir = dir;
       _previewFrameInterval = interval;
       _previewFrameCount = count;
+      final existingFrames = await _scanExistingPreviewFrames(dir, count);
+      if (!mounted || generation != _thumbGeneration) return;
+      _readyPreviewFrames
+        ..clear()
+        ..addAll(existingFrames);
       final metaFile = File(
         '${dir.path}${Platform.pathSeparator}meta.json',
       );
@@ -1870,34 +1964,47 @@ class _PlayerPageState extends State<PlayerPage> {
               meta is Map &&
               (meta['duration'] as num?)?.round() == duration.round() &&
               (meta['count'] as num?)?.toInt() == count &&
-              meta['done'] == true;
+              meta['done'] == true &&
+              existingFrames.isNotEmpty;
         } catch (_) {}
       }
       if (complete) return;
-      _debugLog('预览缩略图开始生成：${duration.round()}s / $count 张');
+      _debugLog(
+        '预览缩略图开始生成：${duration.round()}s / $count 张（已有 ${existingFrames.length} 张）',
+      );
       final target = await _resolveMediaTarget(video);
       if (target == null || !mounted || generation != _thumbGeneration) {
         return;
       }
-      final player = await _ensurePreviewPlayer();
-      if (player == null || !mounted || generation != _thumbGeneration) {
+      final preview = await _ensurePreviewPlayer();
+      if (preview == null || !mounted || generation != _thumbGeneration) {
         return;
       }
+      final player = preview.player;
+      final controller = preview.controller;
+      // 用 play: true 静音打开并等首帧渲染完成再 pause：
+      // play: false 时 mpv 往往只解析时长不出帧，导致 screenshot 持续返回 null。
       await player.open(
         Media(target.url, httpHeaders: target.headers),
-        play: false,
+        play: true,
       );
-      await player.pause();
       final readyDeadline = DateTime.now().add(const Duration(seconds: 20));
       while (DateTime.now().isBefore(readyDeadline)) {
         if (!mounted || generation != _thumbGeneration) return;
         if (player.state.duration > Duration.zero) break;
-        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
       }
       if (player.state.duration <= Duration.zero) {
-        _debugLog('预览缩略图：隐藏播放器未就绪');
+        _debugLog('预览缩略图：隐藏播放器未就绪（时长为 0）');
         return;
       }
+      try {
+        await controller.waitUntilFirstFrameRendered.timeout(
+          const Duration(seconds: 6),
+        );
+      } catch (_) {}
+      if (!mounted || generation != _thumbGeneration) return;
+      await player.pause();
 
       // 先稀疏生成约 24 张覆盖全片，悬停早期也能显示。
       final indices = <int>[];
@@ -1911,6 +2018,8 @@ class _PlayerPageState extends State<PlayerPage> {
       }
 
       var failures = 0;
+      var generated = 0;
+      var aborted = false;
       for (final index in indices) {
         if (!mounted || generation != _thumbGeneration) return;
         // 主播放器正在缓冲时先让路，避免后台抽帧抢同一路网速。
@@ -1920,8 +2029,8 @@ class _PlayerPageState extends State<PlayerPage> {
           await Future<void>.delayed(const Duration(milliseconds: 200));
         }
         if (!mounted || generation != _thumbGeneration) return;
+        if (_readyPreviewFrames.contains(index)) continue;
         final file = File('${dir.path}${Platform.pathSeparator}$index.jpg');
-        if (await file.exists()) continue;
         final seconds = (index * interval).clamp(0.0, duration - 0.5);
         try {
           await player.seek(
@@ -1929,20 +2038,26 @@ class _PlayerPageState extends State<PlayerPage> {
           );
         } catch (_) {
           failures++;
-          if (failures >= 6) break;
+          if (failures >= 6) {
+            aborted = true;
+            break;
+          }
           continue;
         }
-        final deadline = DateTime.now().add(const Duration(seconds: 2));
-        while (DateTime.now().isBefore(deadline)) {
+        await _waitForPreviewSeekSettled(player, seconds, generation);
+        if (!mounted || generation != _thumbGeneration) return;
+        var raw = await player.screenshot(format: 'image/jpeg');
+        if (raw == null || raw.isEmpty) {
+          await Future<void>.delayed(const Duration(milliseconds: 180));
           if (!mounted || generation != _thumbGeneration) return;
-          final pos = player.state.position.inMilliseconds / 1000;
-          if ((pos - seconds).abs() <= 2.5) break;
-          await Future<void>.delayed(const Duration(milliseconds: 50));
+          raw = await player.screenshot(format: 'image/jpeg');
         }
-        final raw = await player.screenshot(format: 'image/jpeg');
         if (raw == null || raw.isEmpty) {
           failures++;
-          if (failures >= 6) break;
+          if (failures >= 6) {
+            aborted = true;
+            break;
+          }
           continue;
         }
         failures = 0;
@@ -1952,6 +2067,8 @@ class _PlayerPageState extends State<PlayerPage> {
         final temp = File('${file.path}.tmp');
         await temp.writeAsBytes(bytes, flush: true);
         await temp.rename(file.path);
+        _readyPreviewFrames.add(index);
+        generated++;
         // 用户正停着鼠标时，新帧写好后也立即刷新预览。
         if (mounted &&
             generation == _thumbGeneration &&
@@ -1963,18 +2080,25 @@ class _PlayerPageState extends State<PlayerPage> {
           );
         }
         // 每帧之间留一点空隙，降低持续 CPU / 网络占用。
-        await Future<void>.delayed(const Duration(milliseconds: 120));
+        await Future<void>.delayed(const Duration(milliseconds: 100));
       }
       if (mounted && generation == _thumbGeneration) {
-        await metaFile.writeAsString(
-          jsonEncode({
-            'duration': duration.round(),
-            'count': count,
-            'interval': interval,
-            'done': true,
-          }),
-        );
-        _debugLog('预览缩略图生成完成：$count 张');
+        final totalReady = _readyPreviewFrames.length;
+        if (!aborted && totalReady > 0) {
+          await metaFile.writeAsString(
+            jsonEncode({
+              'duration': duration.round(),
+              'count': count,
+              'interval': interval,
+              'done': true,
+            }),
+          );
+          _debugLog('预览缩略图生成完成：$totalReady/$count 张（本次新增 $generated 张）');
+        } else {
+          _debugLog(
+            '预览缩略图未完成：已有 $totalReady/$count 张（aborted=$aborted, failures=$failures）',
+          );
+        }
       }
     } catch (error) {
       _debugLog('预览缩略图生成失败：$error');
@@ -1994,6 +2118,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _previewFramesDir = null;
     _previewFrameInterval = null;
     _previewFrameCount = 0;
+    _readyPreviewFrames.clear();
     final player = _previewPlayer;
     _previewPlayer = null;
     _previewController = null;
@@ -2012,13 +2137,23 @@ class _PlayerPageState extends State<PlayerPage> {
     final dir = _previewFramesDir;
     final interval = _previewFrameInterval;
     final count = _previewFrameCount;
-    if (dir == null || interval == null || count <= 0) return null;
+    if (dir == null ||
+        interval == null ||
+        count <= 0 ||
+        _readyPreviewFrames.isEmpty) {
+      return null;
+    }
     final target = (seconds / interval).round().clamp(0, count - 1);
-    for (var offset = 0; offset <= 4; offset++) {
-      for (final index in [target - offset, target + offset]) {
-        if (index < 0 || index >= count) continue;
-        final file = File('${dir.path}${Platform.pathSeparator}$index.jpg');
-        if (file.existsSync()) return file.path;
+    final maxRadius = math.max(6, (count / 24).ceil());
+    for (var offset = 0; offset <= maxRadius; offset++) {
+      final before = target - offset;
+      if (before >= 0 && _readyPreviewFrames.contains(before)) {
+        return '${dir.path}${Platform.pathSeparator}$before.jpg';
+      }
+      if (offset == 0) continue;
+      final after = target + offset;
+      if (after < count && _readyPreviewFrames.contains(after)) {
+        return '${dir.path}${Platform.pathSeparator}$after.jpg';
       }
     }
     return null;
@@ -3327,18 +3462,21 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
             ),
           ),
-          // 隐藏的预览播放器需要一块纹理才能 screenshot；放在左上角 2x2，
-          // 不参与交互，也不影响主画面。
+          // 隐藏的预览播放器需要一块实际绘制的纹理才能 screenshot；
+          // 用极低透明度 16x9 放在左上角，既确保 Flutter 绘制纹理又不影响主画面。
           if (!touch && !_isTv && _previewController != null)
             Positioned(
               left: 0,
               top: 0,
-              width: 2,
-              height: 2,
+              width: 16,
+              height: 9,
               child: IgnorePointer(
-                child: Video(
-                  controller: _previewController!,
-                  controls: (state) => const SizedBox.shrink(),
+                child: Opacity(
+                  opacity: 0.01,
+                  child: Video(
+                    controller: _previewController!,
+                    controls: (state) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
             ),
@@ -3535,21 +3673,30 @@ class _PlayerPageState extends State<PlayerPage> {
                   }
                 },
                 onPointerMove: (event) {
-                  final dy = event.localPosition.dy;
-                  if (!_seekPreviewDragging ||
-                      _durationSec <= 0 ||
-                      dy < 36 ||
-                      dy > 84) {
+                  if (!_seekPreviewDragging || _durationSec <= 0) {
                     return;
                   }
                   final width = MediaQuery.sizeOf(context).width;
                   final trackWidth = (width - 32).clamp(1.0, double.infinity);
                   final percent = ((event.localPosition.dx - 16) / trackWidth)
                       .clamp(0.0, 1.0);
-                  _updateSeekPreview(
-                    _durationSec * percent,
-                    dx: event.localPosition.dx,
-                  );
+                  final targetSec = _durationSec * percent;
+                  final cachedPath = _previewPathFor(targetSec);
+                  if (cachedPath != null) {
+                    _seekPreview.value = _SeekPreviewState(
+                      imagePath: cachedPath,
+                      timeSec: targetSec,
+                      visible: true,
+                      dx: event.localPosition.dx,
+                    );
+                  } else {
+                    // 内建进度条已经在 seek 主播放器，这里只抓帧不重复 seek。
+                    _updateSeekPreview(
+                      targetSec,
+                      dx: event.localPosition.dx,
+                      seek: false,
+                    );
+                  }
                 },
                 onPointerUp: (_) {
                   _seekPreviewDragging = false;
@@ -4119,13 +4266,16 @@ class _SeekPreviewState {
 
   _SeekPreviewState copyWith({
     Uint8List? image,
+    String? imagePath,
+    bool clearImage = false,
+    bool clearImagePath = false,
     double? timeSec,
     bool? visible,
     double? dx,
   }) {
     return _SeekPreviewState(
-      image: image ?? this.image,
-      imagePath: imagePath,
+      image: clearImage ? null : (image ?? this.image),
+      imagePath: clearImagePath ? null : (imagePath ?? this.imagePath),
       timeSec: timeSec ?? this.timeSec,
       visible: visible ?? this.visible,
       dx: dx ?? this.dx,
