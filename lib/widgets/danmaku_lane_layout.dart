@@ -12,6 +12,11 @@ class DanmakuLaneLayout {
 
   static const empty = DanmakuLaneLayout._([]);
 
+  // 按轨道和滚动时间分配绘制预算。不能在画到第 60 条时截断，
+  // 否则先入场的弹幕占满左侧后，右侧的新弹幕会被整批跳过。
+  static const maxScrolling = 60;
+  static const fixedDuration = 4.0;
+
   final List<int> _lanes;
 
   int get length => _lanes.length;
@@ -39,16 +44,26 @@ class DanmakuLaneLayout {
 
     final laneGap = (fontSize * 1.72).clamp(26.0, 54.0).toDouble();
     final visibleLanes = ((viewportHeight - 90.0 - 74.0) / laneGap).floor() + 1;
-    final lanes = laneCount.clamp(1, math.max(1, visibleLanes)).toInt();
+    final lanes = laneCount.clamp(1, visibleLanes.clamp(1, 12));
+    final minEntryInterval = lifetimeSeconds / (maxScrolling ~/ lanes);
     final scrollTracks = List.generate(lanes, (_) => <_ScrollTrack>[]);
     final topFixedTracks = List.generate(lanes, (_) => <_FixedTrack>[]);
     final bottomFixedTracks = List.generate(lanes, (_) => <_FixedTrack>[]);
     final placements = List<int>.filled(comments.length, -1);
 
+    var denseThrough = -1;
     for (var index = 0; index < comments.length; index++) {
       final comment = comments[index];
       final width = measureWidth(comment.text);
       final start = comment.timeSec;
+
+      // 时间已升序排列。仅在一个滚动周期内可能同屏超过 60 条的
+      // 区间分摊入场时间，普通片段仍只检查碰撞。
+      final last = index + maxScrolling;
+      if (last < comments.length &&
+          comments[last].timeSec - start < lifetimeSeconds) {
+        denseThrough = last;
+      }
 
       if (comment.mode == 4 || comment.mode == 5) {
         final top = comment.mode == 5;
@@ -86,6 +101,7 @@ class DanmakuLaneLayout {
       );
       final lane = _findScrollLane(
         lanes: lanes,
+        minEntryInterval: index <= denseThrough ? minEntryInterval : 0,
         track: track,
         scrollTracks: scrollTracks,
         topFixedTracks: topFixedTracks,
@@ -100,11 +116,11 @@ class DanmakuLaneLayout {
   }
 
   static const _horizontalPadding = 40.0;
-  static const _fixedDuration = 4.0;
   static const _entryGap = 8.0;
 
   static int _findScrollLane({
     required int lanes,
+    required double minEntryInterval,
     required _ScrollTrack track,
     required List<List<_ScrollTrack>> scrollTracks,
     required List<List<_FixedTrack>> topFixedTracks,
@@ -112,6 +128,10 @@ class DanmakuLaneLayout {
     for (var lane = 0; lane < lanes; lane++) {
       final active = scrollTracks[lane]
         ..removeWhere((previous) => previous.goneAt <= track.start);
+      if (active.isNotEmpty &&
+          track.start - active.last.start < minEntryInterval) {
+        continue;
+      }
       if (active.any((previous) => track.conflictsWith(previous))) {
         continue;
       }
@@ -209,7 +229,7 @@ class _FixedTrack {
   final double width;
   final double viewportWidth;
 
-  double get end => start + DanmakuLaneLayout._fixedDuration;
+  double get end => start + DanmakuLaneLayout.fixedDuration;
   double get left => (viewportWidth - width) / 2;
   double get right => left + width;
 }

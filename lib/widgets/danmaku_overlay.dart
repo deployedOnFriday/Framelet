@@ -220,11 +220,9 @@ class _DanmakuPainter extends CustomPainter {
   final double lifetimeSeconds;
   final int laneCount;
 
-  static const _maxActive = 60;
-
   @override
   void paint(Canvas canvas, Size size) {
-    if (comments.isEmpty) return;
+    if (comments.isEmpty || size.isEmpty || lifetimeSeconds <= 0) return;
     final position = clock.value;
     final floor = position - lifetimeSeconds;
     final laneGap = (fontSize * 1.72).clamp(26.0, 54.0).toDouble();
@@ -242,28 +240,29 @@ class _DanmakuPainter extends CustomPainter {
       }
     }
 
-    var painted = 0;
+    // 数量和间距在排轨时确定。每条已入场的弹幕都画到离开视口，
+    // 避免按时间截断导致右侧空白，或回退时从半屏突然出现。
+    final minTop = (size.height / 2).clamp(0.0, 54.0);
+    final maxTop = (size.height - 90.0).clamp(minTop, size.height);
     for (var i = lo; i < comments.length; i++) {
       final comment = comments[i];
       if (comment.timeSec > position) break;
-      if (painted >= _maxActive) break;
       final elapsed = position - comment.timeSec;
       final lane = laneLayout.laneOf(i);
       if (lane < 0 || lane >= lanes) continue;
+      final fixed = comment.mode == 4 || comment.mode == 5;
+      if (fixed && elapsed >= DanmakuLaneLayout.fixedDuration) continue;
       final textPainters = paintersFor(comment.text, comment.color & 0xFFFFFF);
       final width = textPainters.width;
 
-      if (comment.mode == 4 || comment.mode == 5) {
-        // 顶部/底部固定弹幕，停留 4 秒
-        if (elapsed > 4) continue;
+      if (fixed) {
         final top =
             (comment.mode == 5
                     ? 74.0 + lane * laneGap
                     : size.height - 130.0 - lane * laneGap)
-                .clamp(54.0, size.height - 54)
+                .clamp(minTop, size.height - minTop)
                 .toDouble();
         textPainters.paint(canvas, Offset((size.width - width) / 2, top));
-        painted++;
         continue;
       }
 
@@ -271,10 +270,8 @@ class _DanmakuPainter extends CustomPainter {
       final progress = (elapsed / lifetimeSeconds).clamp(0.0, 1.0);
       final left = size.width - progress * (size.width + width + 40);
       if (left + width <= 0) continue;
-      final maxTop = (size.height - 90.0).clamp(54.0, size.height).toDouble();
-      final top = (74.0 + lane * laneGap).clamp(54.0, maxTop).toDouble();
+      final top = (74.0 + lane * laneGap).clamp(minTop, maxTop).toDouble();
       textPainters.paint(canvas, Offset(left, top));
-      painted++;
     }
   }
 
