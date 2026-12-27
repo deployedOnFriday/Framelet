@@ -843,6 +843,16 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('网络缓存'), findsOneWidget);
+    expect(find.text('WebDAV 磁盘缓存'), findsOneWidget);
+    for (final gb in [0, 2, 5, 10]) {
+      expect(find.byKey(ValueKey('playback-disk-$gb')), findsOneWidget);
+    }
+    expect(find.byKey(const ValueKey('playback-adaptive')), findsOneWidget);
+    expect(find.byKey(const ValueKey('playback-network-stats')), findsOneWidget);
+    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+      final previews = find.byKey(const ValueKey('playback-webdav-previews'));
+      expect(tester.widget<Switch>(previews).value, isFalse);
+    }
     final standardChip = find.byKey(
       const ValueKey('playback-cache-NetworkCacheMode.standard'),
     );

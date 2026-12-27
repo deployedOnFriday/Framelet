@@ -226,7 +226,8 @@ class _SettingsPageState extends State<SettingsPage>
                 subtitle: switch (prefs.networkCacheMode) {
                   NetworkCacheMode.standard =>
                     '标准：前向 512MB / 后向 128MB，预读 180 秒',
-                  NetworkCacheMode.weak => '弱网：前向 1GB / 后向 256MB，预读 600 秒',
+                  NetworkCacheMode.weak =>
+                    '弱网：前向 1GB / 后向 256MB，预读 600 秒，优先保证缓冲余量',
                   NetworkCacheMode.custom =>
                     '自定义：前向 ${prefs.customCacheMb}MB / '
                         '后向 ${prefs.customBackCacheMb}MB，'
@@ -246,6 +247,44 @@ class _SettingsPageState extends State<SettingsPage>
                   }
                 },
               ),
+              _divider(),
+              _chipRow<int>(
+                keyPrefix: 'playback-disk',
+                title: 'WebDAV 磁盘缓存',
+                subtitle: '边播边下载，按需占用空间。切集或退出时清理，不支持分段读取时自动直连',
+                options: [
+                  for (final gb in PlaybackPreferences.diskOptions)
+                    (value: gb, label: gb == 0 ? '关闭' : '$gb GB'),
+                ],
+                current: prefs.webDavDiskGb,
+                onChanged: prefs.setWebDavDiskGb,
+              ),
+              _divider(),
+              _playbackSwitch(
+                key: 'playback-adaptive',
+                title: 'WebDAV 动态预缓冲',
+                subtitle: '根据下载速度和波动调整开播及恢复播放前的缓冲量，弱网时可能多等几秒',
+                value: prefs.adaptiveBuffer,
+                onChanged: prefs.setAdaptiveBuffer,
+              ),
+              _divider(),
+              _playbackSwitch(
+                key: 'playback-network-stats',
+                title: 'WebDAV 播放统计',
+                subtitle: '播放时显示下载速度、视频码率和预计还能播放多久',
+                value: prefs.showNetworkStats,
+                onChanged: prefs.setShowNetworkStats,
+              ),
+              if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ...[
+                _divider(),
+                _playbackSwitch(
+                  key: 'playback-webdav-previews',
+                  title: 'WebDAV 后台生成进度条预览图',
+                  subtitle: '开启后会额外读取视频，可能影响播放流畅度。关闭后仍可查看已有预览图',
+                  value: prefs.webDavBackgroundPreviews,
+                  onChanged: prefs.setWebDavBackgroundPreviews,
+                ),
+              ],
               _divider(),
               _playbackSwitch(
                 key: 'playback-hwdec',

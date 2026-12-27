@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 
+import '../models/media_source.dart';
 import 'credential_store.dart';
 
 /// 网络流播放的内存预读档位。
@@ -46,6 +47,29 @@ class PlaybackPreferences extends ChangeNotifier {
   /// 网络缓存档位：标准 / 弱网 / 自定义。
   NetworkCacheMode networkCacheMode = NetworkCacheMode.standard;
 
+  static const diskOptions = [0, 2, 5, 10];
+  int webDavDiskGb = 5;
+  bool adaptiveBuffer = true;
+  bool showNetworkStats = true;
+
+  /// 桌面端后台抽帧会对同一文件发起额外的随机读取。
+  bool webDavBackgroundPreviews = false;
+
+  bool canGeneratePreviews(MediaSourceKind kind) =>
+      kind != MediaSourceKind.webdav || webDavBackgroundPreviews;
+
+  /// 播放器跨媒体源复用，每次打开都要重设缓冲策略。
+  Map<String, String> bufferingProperties(MediaSourceKind kind) {
+    final webDav = kind == MediaSourceKind.webdav;
+    final weak = webDav && networkCacheMode == NetworkCacheMode.weak;
+    return {
+      'cache-pause-wait': webDav && adaptiveBuffer
+          ? (weak ? '12' : '8')
+          : (weak ? '6' : (webDav ? '3' : '1')),
+      'cache-pause-initial': weak || (webDav && adaptiveBuffer) ? 'yes' : 'no',
+    };
+  }
+
   /// 自定义档位：前向缓存、后向缓存（MB）与预读时长（秒）。
   int customCacheMb = 768;
   int customBackCacheMb = 192;
@@ -86,6 +110,12 @@ class PlaybackPreferences extends ChangeNotifier {
       rememberVolume =
           await _store.read('framelet.player.rememberVolume') != '0';
       hardwareDecode = await _store.read('framelet.player.hwdec') != '0';
+      webDavBackgroundPreviews =
+          await _store.read('framelet.player.webDavBackgroundPreviews') == '1';
+      final diskGb = int.tryParse(await _store.read('framelet.player.webDavDiskGb') ?? '');
+      webDavDiskGb = diskOptions.contains(diskGb) ? diskGb! : 5;
+      adaptiveBuffer = await _store.read('framelet.player.adaptiveBuffer') != '0';
+      showNetworkStats = await _store.read('framelet.player.showNetworkStats') != '0';
       final cacheModeName = await _store.read('framelet.player.cacheMode');
       final legacyWeak = await _store.read('framelet.player.weakCache') == '1';
       networkCacheMode = switch (cacheModeName) {
@@ -204,6 +234,25 @@ class PlaybackPreferences extends ChangeNotifier {
 
   Future<void> setHardwareDecode(bool value) =>
       _saveBool('framelet.player.hwdec', value, (v) => hardwareDecode = v);
+
+  Future<void> setWebDavBackgroundPreviews(bool value) => _saveBool(
+    'framelet.player.webDavBackgroundPreviews',
+    value,
+    (v) => webDavBackgroundPreviews = v,
+  );
+
+  Future<void> setWebDavDiskGb(int value) async {
+    if (!diskOptions.contains(value)) return;
+    await _saveString('framelet.player.webDavDiskGb', value, (v) => webDavDiskGb = v);
+  }
+
+  Future<void> setAdaptiveBuffer(bool value) => _saveBool(
+    'framelet.player.adaptiveBuffer', value, (v) => adaptiveBuffer = v,
+  );
+
+  Future<void> setShowNetworkStats(bool value) => _saveBool(
+    'framelet.player.showNetworkStats', value, (v) => showNetworkStats = v,
+  );
 
   Future<void> setNetworkCacheMode(NetworkCacheMode mode) async {
     networkCacheMode = mode;

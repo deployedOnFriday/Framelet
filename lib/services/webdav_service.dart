@@ -780,7 +780,8 @@ class WebDavService {
     String filePath,
   ) async {
     final base = playUrl(source, filePath);
-    if (_ipv4Pattern.hasMatch(base.host)) {
+    // HTTPS 需要保留原域名用于 TLS 握手及证书验证。
+    if (base.scheme == 'https' || _ipv4Pattern.hasMatch(base.host)) {
       return (url: base, hostHeader: null);
     }
     try {

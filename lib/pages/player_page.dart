@@ -10,6 +10,7 @@ import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../core/utils/device_profile.dart';
 import '../models/media_source.dart';
@@ -18,6 +19,7 @@ import '../services/danmaku_service.dart';
 import '../services/jellyfin_service.dart';
 import '../services/media_library.dart';
 import '../services/playback_history.dart';
+import '../services/playback_network.dart';
 import '../services/playback_preferences.dart';
 import '../services/player_host.dart';
 import '../services/playback_session.dart';
@@ -27,8 +29,10 @@ import '../services/skip_marks_service.dart';
 import '../services/subtitle_preferences.dart';
 import '../services/subtitle_service.dart';
 import '../services/thumbnail_service.dart';
+import '../services/webdav_cache.dart';
 import '../services/webdav_service.dart';
 import '../widgets/danmaku_overlay.dart';
+import '../widgets/playback_network_bar.dart';
 import '../widgets/subtitle_picker_dialog.dart';
 
 /// 沉浸式播放页：media_kit 硬件解码 + WebDAV Basic 认证流。
@@ -65,6 +69,9 @@ class _PlayerPageState extends State<PlayerPage> {
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _focusNode = FocusNode();
   final CredentialStore _store = CredentialStore();
+  final _networkStats = ValueNotifier<PlaybackNetworkStats?>(null);
+  WebDavCache? _diskCache;
+  PlaybackNetwork? _network;
 
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Duration>? _durationSub;
@@ -324,6 +331,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // 播完自动连播：记录完播进度后切下一集
     _completedSub = _player.stream.completed.listen((completed) async {
       if (!_acceptStreamEvents ||
+          _diskCache?.failed == true ||
           !completed ||
           _advanceGuard.busy ||
           _durationSec <= 0) {
@@ -495,6 +503,8 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void dispose() {
     _sessions.cancelAll();
+    _releaseNetwork();
+    _networkStats.dispose();
     _restoreMobileFullscreen();
     _recordProgress();
     _danmakuClock.dispose();
@@ -964,19 +974,44 @@ class _PlayerPageState extends State<PlayerPage> {
     await _open(session: session);
   }
 
-  Future<void> _open({bool initial = false, PlaybackSession? session}) async {
+  void _releaseNetwork() {
+    _network?.dispose();
+    _network = null;
+    _networkStats.value = null;
+    final disk = _diskCache;
+    _diskCache = null;
+    if (disk != null) unawaited(disk.close());
+  }
+
+  void _fallbackToDirect(PlaybackSession session) {
+    if (!mounted || !_sessions.isCurrent(session) || _diskCache == null) return;
+    final position = _positionSec > 1 ? _positionSec : (_resumeTarget ?? 0);
+    _showOsd('磁盘缓存不可用，已切换为直连');
+    setState(() {
+      _errorMessage = null;
+      _seekedToStart = false;
+    });
+    unawaited(_open(directPosition: position));
+  }
+
+  Future<void> _open({
+    bool initial = false,
+    PlaybackSession? session,
+    double? directPosition,
+  }) async {
     // 初始打开或重试没有预先生成会话时，在第一个 await 之前生成新会话。
     final active = session ?? _sessions.begin(_current);
     if (!_sessions.isCurrent(active)) return;
     _acceptStreamEvents = false;
+    _releaseNetwork();
     _resumeSeekTimer?.cancel();
     _resumeSeekTarget = null;
     if (_mediaReady && mounted) {
       setState(() => _mediaReady = false);
     }
-    _resumeTarget = initial
-        ? (widget.startPosition ?? _resumePositionOf(_current))
-        : _resumePositionOf(_current);
+    _resumeTarget = directPosition ??
+        (initial ? widget.startPosition : null) ??
+        _resumePositionOf(_current);
     // 让 mpv 在加载时就落在续播点，而不是先解码片头再 seek。
     // 只靠打开后的 seek 会闪出一帧片头；先设置 start 后，解码出的
     // 第一帧就是续播位置。
@@ -998,6 +1033,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final authPassword = password ?? '';
+    final prefs = PlaybackPreferences.instance;
     try {
       var mediaUrl = Uri.file(video.path).toString();
       final headers = <String, String>{};
@@ -1020,15 +1056,40 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!mounted || !_sessions.isCurrent(active)) return;
         mediaUrl = playTarget.url.toString();
         final auth = WebDavService.authHeader(source.username, authPassword);
-        _probe(playTarget.url, auth, session: active);
         headers['Authorization'] = auth;
         if (playTarget.hostHeader != null) {
           headers['Host'] = playTarget.hostHeader!;
         }
+        if (directPosition == null && prefs.webDavDiskGb > 0) {
+          WebDavCache? disk;
+          try {
+            final root = await getApplicationCacheDirectory();
+            if (!mounted || !_sessions.isCurrent(active)) return;
+            disk = await WebDavCache.open(
+              playTarget.url,
+              headers,
+              capacity: prefs.webDavDiskGb << 30,
+              root: Directory('${root.path}/webdav-v1'),
+            );
+          } catch (_) {
+            // 平台无缓存目录或无法监听回环地址时继续直连。
+          }
+          if (!mounted || !_sessions.isCurrent(active)) {
+            await disk?.close();
+            return;
+          }
+          if (disk != null) {
+            _diskCache = disk;
+            mediaUrl = disk.url.toString();
+            headers.clear();
+          } else {
+            _probeResult = '无法启用分段缓存，使用直连';
+          }
+        } else if (directPosition == null) {
+          unawaited(_probe(playTarget.url, auth, session: active));
+        }
       }
       if (!_sessions.isCurrent(active)) return;
-      _debugLog('播放地址: $mediaUrl');
-      _debugLog('源文件路径: ${video.path}');
 
       // 关键：libmpv 会读取系统环境变量 http_proxy/https_proxy 走代理，
       // 而本机 1501 代理不放行媒体服务器——必须显式禁用。
@@ -1051,7 +1112,6 @@ class _PlayerPageState extends State<PlayerPage> {
         }
         // 网络流内存预读：标准给足日常缓冲，弱网再放大前向/后向缓存，
         // 用更多内存换更长的抗卡顿时长。改动下次打开生效。
-        final prefs = PlaybackPreferences.instance;
         final (
           cacheMb,
           backCacheMb,
@@ -1066,9 +1126,14 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         };
         final cacheProperties = <String, String>{
+          // WebDAV 有独立的环形缓存，禁止 mpv 再把同一视频无限追加到临时文件。
+          'cache-on-disk': source.isWebDav ? 'no' : 'yes',
+          'cache-secs': source.isWebDav ? '$readaheadSecs' : '3600000',
+          'network-timeout': _diskCache != null ? '40' : '5',
           'demuxer-max-bytes': '${cacheMb * 1024 * 1024}',
           'demuxer-max-back-bytes': '${backCacheMb * 1024 * 1024}',
           'demuxer-readahead-secs': '$readaheadSecs',
+          ...prefs.bufferingProperties(source.kind),
         };
         for (final property in cacheProperties.entries) {
           if (!_sessions.isCurrent(active)) return;
@@ -1086,6 +1151,19 @@ class _PlayerPageState extends State<PlayerPage> {
       );
       if (!mounted || !_sessions.isCurrent(active)) return;
       _acceptStreamEvents = true;
+      if (source.isWebDav && platform is NativePlayer) {
+        _network = PlaybackNetwork(
+          platform,
+          _networkStats,
+          cache: _diskCache,
+          fileSize: video.sizeBytes,
+          adaptive: prefs.adaptiveBuffer
+              ? AdaptiveBuffer(weak: prefs.networkCacheMode == NetworkCacheMode.weak)
+              : null,
+          target: int.parse(prefs.bufferingProperties(source.kind)['cache-pause-wait']!),
+          onFailure: () => _fallbackToDirect(active),
+        );
+      }
       final duration = _player.state.duration;
       if (duration > Duration.zero) _handleDuration(duration);
       if (_usesSystemVolume) await _player.setVolume(100);
@@ -1102,7 +1180,14 @@ class _PlayerPageState extends State<PlayerPage> {
         unawaited(_loadDanmaku(silent: !initial, session: active));
       }
     } catch (error) {
-      if (_sessions.isCurrent(active)) _acceptStreamEvents = false;
+      if (_sessions.isCurrent(active)) {
+        _acceptStreamEvents = false;
+        if (_diskCache != null && mounted) {
+          _fallbackToDirect(active);
+          return;
+        }
+        _releaseNetwork();
+      }
       _debugLog('open() 异常: $error');
       if (mounted && _sessions.isCurrent(active)) {
         setState(() {
@@ -1543,9 +1628,9 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     final owner = session ?? _sessions.active;
     bool isActive() => mounted && _sessions.isCurrent(owner);
+    final client = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 6);
     try {
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 6);
       final request = await client.getUrl(url);
       request.headers.set(HttpHeaders.authorizationHeader, auth);
       request.headers.set(HttpHeaders.rangeHeader, 'bytes=0-0');
@@ -1567,17 +1652,18 @@ class _PlayerPageState extends State<PlayerPage> {
         final socket = await response.detachSocket();
         socket.destroy();
       } catch (_) {}
-      client.close(force: true);
     } on TimeoutException {
-      _debugLog('自检超时: $url');
+      _debugLog('自检超时');
       if (isActive()) {
-        setState(() => _probeResult = '超时（服务器无响应）· $url');
+        setState(() => _probeResult = '超时（服务器无响应）');
       }
     } catch (error) {
       _debugLog('自检失败: $error');
       if (isActive()) {
         setState(() => _probeResult = '${error.runtimeType}: $error');
       }
+    } finally {
+      client.close(force: true);
     }
   }
 
@@ -1807,6 +1893,9 @@ class _PlayerPageState extends State<PlayerPage> {
         'hr-seek': 'no',
         'hr-seek-framedrop': 'yes',
         'vd-lavc-threads': '1',
+        // 即使手动开启了后台预览，也只短暂预读，避免整段写入磁盘。
+        'cache-on-disk': 'no',
+        'cache-secs': '2',
         'demuxer-max-bytes': '${16 * 1024 * 1024}',
         'demuxer-max-back-bytes': '0',
         'demuxer-readahead-secs': '2',
@@ -1953,6 +2042,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _readyPreviewFrames
         ..clear()
         ..addAll(existingFrames);
+      // 仍可悬停查看本地已有的帧。关闭后台抽帧时不解析远程地址、不启动第二路播放。
+      final source = MediaLibrary.instance.sourceById(video.sourceId);
+      if (source == null ||
+          !PlaybackPreferences.instance.canGeneratePreviews(source.kind)) {
+        return;
+      }
       final metaFile = File(
         '${dir.path}${Platform.pathSeparator}meta.json',
       );
@@ -3487,7 +3582,7 @@ class _PlayerPageState extends State<PlayerPage> {
             Positioned.fill(child: _MobilePlayerControls(page: this)),
           if (touch) _buildSkipPrompt(context),
           if (!_mediaReady && _errorMessage == null)
-            const Positioned.fill(
+            Positioned.fill(
               child: ColoredBox(
                 color: Colors.black,
                 child: IgnorePointer(
@@ -3495,7 +3590,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        SizedBox(
+                        const SizedBox(
                           width: 34,
                           height: 34,
                           child: CircularProgressIndicator(
@@ -3503,10 +3598,15 @@ class _PlayerPageState extends State<PlayerPage> {
                             color: Colors.white54,
                           ),
                         ),
-                        SizedBox(height: 16),
-                        Text(
-                          '正在打开视频…',
-                          style: TextStyle(color: Colors.white54, fontSize: 13),
+                        const SizedBox(height: 16),
+                        ValueListenableBuilder<PlaybackNetworkStats?>(
+                          valueListenable: _networkStats,
+                          builder: (_, data, _) => Text(
+                            data == null || !data.buffering
+                                ? '正在打开视频…'
+                                : '正在缓冲  ${data.ready.floor()} / ${data.target} 秒',
+                            style: const TextStyle(color: Colors.white70, fontSize: 13),
+                          ),
                         ),
                       ],
                     ),
@@ -4171,6 +4271,8 @@ class _PlayerPageState extends State<PlayerPage> {
             ),
           ),
         ),
+        if (PlaybackPreferences.instance.showNetworkStats)
+          PlaybackNetworkBar(stats: _networkStats),
       ],
     );
   }
@@ -4326,26 +4428,25 @@ class _SeekPreview extends StatelessWidget {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            SizedBox(
-              width: width,
-              height: height,
-              child: image != null
-                  ? Image.memory(
-                      image!,
-                      fit: BoxFit.cover,
-                      cacheWidth: 352,
-                      gaplessPlayback: true,
-                    )
-                  : imagePath != null
-                  ? Image.file(
-                      File(imagePath!),
-                      fit: BoxFit.cover,
-                      cacheWidth: 352,
-                      gaplessPlayback: true,
-                      errorBuilder: (_, _, _) => _placeholder,
-                    )
-                  : _placeholder,
-            ),
+            if (image != null || imagePath != null)
+              SizedBox(
+                width: width,
+                height: height,
+                child: image != null
+                    ? Image.memory(
+                        image!,
+                        fit: BoxFit.cover,
+                        cacheWidth: 352,
+                        gaplessPlayback: true,
+                      )
+                    : Image.file(
+                        File(imagePath!),
+                        fit: BoxFit.cover,
+                        cacheWidth: 352,
+                        gaplessPlayback: true,
+                        errorBuilder: (_, _, _) => _placeholder,
+                      ),
+              ),
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
               child: Text(
@@ -4942,6 +5043,8 @@ class _MobilePlayerControlsState extends State<_MobilePlayerControls> {
             ),
           ),
         ),
+        if (PlaybackPreferences.instance.showNetworkStats)
+          PlaybackNetworkBar(stats: widget.page._networkStats),
       ],
     );
   }
